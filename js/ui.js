@@ -102,13 +102,19 @@ let bottomNavFrame=0;
 function syncBottomNavViewport(){
   const nav=document.getElementById('bottomNav'),viewport=window.visualViewport;
   if(!nav)return;
-  if(getDevice()!=='phone'||!viewport||!Number.isFinite(viewport.height)||viewport.height<=0||!nav.offsetHeight){
-    nav.classList.remove('viewport-anchored');nav.style.removeProperty('--bottom-nav-top');return;
+  const popup=document.getElementById('settingsPopup');
+  const editing=document.activeElement?.matches('input:not([type=button]):not([type=checkbox]):not([type=radio]),textarea,[contenteditable=true]');
+  // WebKit can retain the keyboard-sized visual viewport after the field loses focus.
+  const staleKeyboardHeight=viewport && !editing && viewport.scale===1 &&
+    window.innerHeight-viewport.height-viewport.offsetTop>120;
+  if(getDevice()!=='phone'||!viewport||!Number.isFinite(viewport.height)||viewport.height<=0||!nav.offsetHeight||staleKeyboardHeight){
+    nav.classList.remove('viewport-anchored');nav.style.removeProperty('--bottom-nav-top');
+    if(popup){popup.style.top='auto';popup.style.bottom=(nav.offsetHeight+8)+'px';popup.style.maxHeight='calc(100% - '+(nav.offsetHeight+16)+'px)';popup.style.overflowY='auto';}
+    return;
   }
   const top=Math.max(0,viewport.offsetTop+viewport.height-nav.offsetHeight)+'px';
   if(nav.style.getPropertyValue('--bottom-nav-top')!==top)nav.style.setProperty('--bottom-nav-top',top);
   nav.classList.add('viewport-anchored');
-  const popup=document.getElementById('settingsPopup');
   if(popup){
     popup.style.maxHeight=Math.max(0,viewport.height-nav.offsetHeight-16)+'px';
     popup.style.overflowY='auto';popup.style.bottom='auto';
@@ -119,6 +125,8 @@ function scheduleBottomNavViewport(){
   if(bottomNavFrame)return;
   bottomNavFrame=requestAnimationFrame(()=>{bottomNavFrame=0;syncBottomNavViewport();});
 }
+document.addEventListener('focusin',scheduleBottomNavViewport);
+document.addEventListener('focusout',scheduleBottomNavViewport);
 window.visualViewport?.addEventListener('resize',scheduleBottomNavViewport);
 window.visualViewport?.addEventListener('scroll',scheduleBottomNavViewport,{passive:true});
 window.addEventListener('resize',scheduleBottomNavViewport);

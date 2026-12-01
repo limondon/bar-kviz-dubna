@@ -1,4 +1,4 @@
-const CACHE_NAME = 'bar-spark-v26-cash-preflight';
+const CACHE_NAME = 'bar-spark-v27-mobile-dock';
 const ASSETS = [
   './',
   'index.html',

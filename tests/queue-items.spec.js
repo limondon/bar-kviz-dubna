@@ -265,18 +265,22 @@ test('mobile navigation follows visual viewport changes without a window resize'
   const box=await page.locator('#bottomNav').boundingBox();return Math.round(box.y+box.height);
  }).toBe(expected);
  await checkBottom(page.viewportSize().height);
+ await page.evaluate(()=>{const input=document.createElement('textarea');input.id='keyboard-test';document.body.appendChild(input);input.focus();});
  const visibleHeight=page.viewportSize().height-220;
  await page.evaluate(height=>{__testViewport.height=height;__testViewport.dispatchEvent(new Event('resize'));},visibleHeight);
  await checkBottom(visibleHeight);
  await page.evaluate(()=>{scrollTo(0,500);__testViewport.offsetTop=36;__testViewport.dispatchEvent(new Event('scroll'));});
  await checkBottom(visibleHeight+36);
+ // Closing the keyboard can leave visualViewport unchanged until a later gesture.
+ await page.evaluate(()=>document.querySelector('#keyboard-test').blur());
+ await checkBottom(page.viewportSize().height);
  await page.locator('#bn-settings').click();
  await expect.poll(async()=>{
   const popup=await page.locator('#settingsPopup').boundingBox(),nav=await page.locator('#bottomNav').boundingBox();
   return Math.round(nav.y-popup.y-popup.height);
  }).toBe(8);
  await page.evaluate(o=>window.__remoteSet('orders/b',o),order(2,1,[line('Новый напиток')]));
- await checkBottom(visibleHeight+36);
+ await checkBottom(page.viewportSize().height);
  await page.evaluate(height=>{__testViewport.height=height;__testViewport.offsetTop=0;__testViewport.dispatchEvent(new Event('resize'));},page.viewportSize().height);
  await checkBottom(page.viewportSize().height);
  await page.locator('#bn-settings').click();
