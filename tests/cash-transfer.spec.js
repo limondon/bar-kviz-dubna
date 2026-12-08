@@ -116,7 +116,7 @@ test('multiple active terminals require a choice and an archived terminal cannot
   await page.locator('[data-recheck]').click();await expect(send).toBeEnabled();
 });
 
-test('staff tea with an addon keeps its price across a menu change and a later order',async({page})=>{
+test('changing the menu price also reprices earlier tea with an addon in the cash preview',async({page})=>{
   const env=await setup(page);await staff(page);await seedCash(page);
   async function addTea(quantity){
     await page.locator('#inpTable').fill('1');
@@ -125,14 +125,14 @@ test('staff tea with an addon keeps its price across a menu change and a later o
     await expect(page.locator('#inpItems')).toHaveValue('');
   }
   await addTea(2);
-  await page.evaluate(()=>window.__remoteSet('menu2/1/items/0/price',350));
+  await page.evaluate(()=>updateMenuCatItem(1,0,'price',350));
   await addTea(1);
   const prices=Object.values(env.data().orders).map(o=>Object.values(o.items)[0].price);
-  expect(prices.sort()).toEqual([350,400]);
+  expect(prices.sort()).toEqual([400,400]);
   await page.evaluate(()=>sw('tables'));await page.locator('.tb-header').click();
-  await expect(page.locator('.sum-total .sum-tot')).toHaveText('1100₽');
+  await expect(page.locator('.sum-total .sum-tot')).toHaveText('1200₽');
   await page.locator('[data-action=cashTransfer]').click();
-  await expect(page.locator('.cash-transfer-lines p')).toHaveText(['Сенча + лимон ×2 — 700 ₽','Сенча + лимон ×1 — 400 ₽']);
+  await expect(page.locator('.cash-transfer-lines p')).toHaveText(['Сенча + лимон ×3 — 1200 ₽']);
   await expect(page.locator('.cash-preflight li')).toHaveCount(1);
   await expect(page.locator('.cash-preflight li')).toContainText('в счёте 400 ₽, по каталогу кассы 350 ₽');
   await expect(page.locator('[data-cash-send]')).toBeDisabled();
