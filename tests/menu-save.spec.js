@@ -59,3 +59,19 @@ test('missing remote menu cannot be replaced by builtin defaults',async({page})=
  await page.locator('#newCatName').fill('Бар');await page.evaluate(()=>addMenuCategory());
  await expect(page.locator('#fErr')).toContainText('Меню ещё не загружено');expect(env.data().menu2).toBeNull();expect(env.errors).toEqual([]);
 });
+
+test('menu price correction updates all open visits and preserves closed bills and extras',async({page})=>{
+ const date=new Date().toLocaleDateString('en-CA'),tables={},orders={};
+ for(const [id,table,sid,status] of [['a','1','active','open'],['b','2','second','open'],['c','3','paid','closed'],['d','1','previous','closed']]){
+   if(!tables[date+'_'+table])tables[date+'_'+table]={date,tNum:table,sid,status,openedAt:Date.now()};
+   orders[id]={date,table,sid,total:400,items:{one:{name:'Пиво',qty:1,price:200},two:{name:'Пиво',qty:1,price:200}}};
+ }
+ orders.b.items.two={name:'Пиво + Лимон',qty:1,price:250};
+ const env=await setup(page,{tables,orders,menu2:[{cat:'Бар',items:[{name:'Пиво',price:200}]}]});await staff(page);
+ await page.evaluate(()=>updateMenuCatItem(0,0,'price',250));
+ await expect.poll(()=>env.data().orders.b.total).toBe(550);
+ const saved=env.data().orders;
+ expect(saved.a.total).toBe(500);expect(saved.b.items.two.price).toBe(300);
+ expect(saved.c.items.one.price).toBe(200);expect(saved.d.items.one.price).toBe(200);
+ expect(env.errors).toEqual([]);
+});

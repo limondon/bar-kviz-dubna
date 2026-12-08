@@ -1,3 +1,4 @@
+import{reconcileBillPrices}from'./bill-prices.js';
 import{S}from'./state.js';
 import{openCashTransfer}from'./cash-transfer.js';
 import{openCashSettings}from'./cash-settings.js';
@@ -55,6 +56,7 @@ async function loadAll(){
     S.orders=valid.map(([id,o])=>normalizeOrder({...o,id}));
     _ordersLoaded=true;_seedOrderCounter();
     checkNewOrders(S.orders);
+    reconcileBillPrices();
     renderAll();
   }
   const readFailed=()=>fl('fErr','Не удалось загрузить заказы. Проверьте подключение и обновите страницу.');
@@ -63,6 +65,7 @@ async function loadAll(){
 
   onValue(ref(db,'tables'),(snap)=>{
     S.tablesMeta=snap.val()||{};
+    reconcileBillPrices();
     renderAll();
     void autoCloseExpiredTables();
   });
@@ -82,6 +85,7 @@ async function loadAll(){
   onValue(ref(db,'menu2'),(snap)=>{
     const raw=snap.val();
     receiveMenuSnapshot(raw);
+    reconcileBillPrices();
     if(raw){
       if(S.activeTab==='menu')renderMenuPage();
     }else{S.BUILTIN_MENU_LIVE=[];fl('fErr','Меню в базе отсутствует. Проверьте данные перед приёмом заказов.');}

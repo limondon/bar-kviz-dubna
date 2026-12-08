@@ -1,3 +1,4 @@
+import{visitPricePending}from'./bill-prices.js';
 import{S}from'./state.js';
 import{db,ref,update,fbUpdate,push,runTransaction}from'./firebase.js';
 import{todayStr,dateLbl,shiftDS,fmt,fmt2,esc,escAttr,pl,fl,showConfirm,lockScroll,unlockScroll,itemKey,itemExtraPrice}from'./utils.js';
@@ -84,6 +85,7 @@ export async function closeTable(date,tNum,sid){
   const sessionId=sid||expected?.sid||'default',openedAt=expected?.openedAt;
   const ok=await showConfirm(`💳 Закрыть стол ${tNum}?`,'Отметить как оплачен.','ЗАКРЫТЬ / ОПЛАЧЕН');
   if(!ok)return;
+  if(visitPricePending(date,tNum,sessionId)){fl('fInfo','Идёт пересчёт цен. Повторите закрытие после обновления суммы.');return;}
   const closedAt=Date.now();
   try{
     const saved=await runTransaction(ref(db,'tables/'+k),current=>{

@@ -1,3 +1,4 @@
+import{markBillPriceChanges,receiveBillPriceMenu}from'./bill-prices.js';
 import{S}from'./state.js';
 import{db,ref,update,runTransaction}from'./firebase.js';
 import{BUILTIN_MENU,staffOrderMenu}from'./menu-data.js';
@@ -192,11 +193,13 @@ const canonical=value=>JSON.stringify(value,(_,v)=>v&&typeof v==='object'&&!Arra
 export function receiveMenuSnapshot(raw){
   menuSnapshot=raw?copyMenu(normalizeMenu(raw)):null;
   S.BUILTIN_MENU_LIVE=menuSnapshot?copyMenu(menuSnapshot):[];
+  receiveBillPriceMenu(menuSnapshot||[]);
 }
 export async function saveMenuToFirebase(){
   if(menuSnapshot===null){fl('fErr','Меню ещё не загружено. Дождитесь соединения перед редактированием.');return false;}
   if(menuSaving){fl('fErr','Предыдущее изменение ещё сохраняется. Дождитесь завершения.');return false;}
   const expected=canonical(menuSnapshot),desired=copyMenu(S.BUILTIN_MENU_LIVE);
+  markBillPriceChanges(menuSnapshot,desired,Date.now());
   menuSaving=true;
   try{
     const result=await runTransaction(ref(db,'menu2'),current=>{

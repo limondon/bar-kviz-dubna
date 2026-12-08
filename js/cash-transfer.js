@@ -1,3 +1,4 @@
+import{visitPricePending}from'./bill-prices.js';
 import{S}from'./state.js';
 import{db,auth,ref,get,onValue,runTransaction}from'./firebase.js';
 import{esc,lockScroll,unlockScroll}from'./utils.js';
@@ -21,6 +22,7 @@ let active=null;
 function currentBill(date,table,sid){
   const meta=S.tablesMeta[date+'_'+table];
   if(!meta||meta.status==='closed'||(meta.sid||'default')!==sid)throw Error('Это посещение стола уже закрыто или заменено.');
+  if(visitPricePending(date,table,sid))throw Error('Идёт пересчёт цен. Повторите передачу после обновления суммы.');
   return buildCashBill({date,table,sid,orders:S.orders,priceFor:savedMenuPrice});
 }
 export async function openCashTransfer(date,table,sid,previousDevice=''){

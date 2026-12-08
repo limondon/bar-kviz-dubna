@@ -1,4 +1,4 @@
-const CACHE_NAME = 'bar-spark-v27-mobile-dock';
+const CACHE_NAME = 'bar-spark-v28-bill-prices';
 const ASSETS = [
   './',
   'index.html',
@@ -7,6 +7,7 @@ const ASSETS = [
   'style.css',
   'manifest.json',
   'js/main.js',
+  'js/bill-prices.js',
   'js/cash-bill.js',
   'js/cash-transfer.js',
   'js/cash-preflight.js',
