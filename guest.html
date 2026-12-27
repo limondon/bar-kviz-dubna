@@ -4,13 +4,11 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
 <title>Кальянная 1708 — Меню</title>
-<link rel="preconnect" href="https://fonts.googleapis.com">
-<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link rel="preconnect" href="https://www.gstatic.com" crossorigin>
+<link rel="stylesheet" href="guest.css">
+<link rel="modulepreload" href="js/guest.js">
 <link rel="preconnect" href="https://identitytoolkit.googleapis.com" crossorigin>
 <link rel="preconnect" href="https://project-3061022303410047846-default-rtdb.firebaseio.com" crossorigin>
 <link id="guestFonts" href="https://fonts.googleapis.com/css2?family=Playfair+Display:ital,wght@0,400;0,500;0,600;1,400;1,500&family=IBM+Plex+Mono:wght@400;500;600&display=swap" rel="stylesheet" media="print">
-<link rel="stylesheet" href="guest.css">
 </head>
 <body>
 <div class="stripe-bg"></div>
@@ -113,10 +111,10 @@
     status.textContent='Меню пока не открылось. Попробуйте ещё раз или откройте эту же ссылку в Chrome.';
     retry.style.display='';
   }
-  setTimeout(showRetry,8000);
+  setTimeout(showRetry,6000);
   retry.addEventListener('click',()=>{
     const url=new URL(location.href);
-    url.searchParams.set('connection','https');
+    url.searchParams.set('connection',loading.dataset.transport==='https'?'auto':'https');
     location.replace(url.href);
   });
 }

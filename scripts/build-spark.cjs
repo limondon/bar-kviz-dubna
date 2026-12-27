@@ -1,6 +1,20 @@
 'use strict';
 const fs=require('node:fs'),path=require('node:path'),{createHash}=require('node:crypto');
 const root=path.resolve(__dirname,'..');
+// Keep the plain HTML sources runnable. In production load the SDK from the
+// same origin in the first script request, even if the Google CDN is blocked.
+function guestBundle(){
+  const contents=fs.readFileSync(path.join(root,'js/guest.js'),'utf8')
+    .replace(/https:\/\/www\.gstatic\.com\/firebasejs\/10\.14\.1\/firebase-(app|auth|database)\.js/g,'@firebase/$1');
+  const result=require('esbuild').buildSync({
+    stdin:{contents,resolveDir:path.join(root,'js'),sourcefile:'guest.js'},
+    platform:'browser',format:'esm',target:'es2019',bundle:true,minify:true,
+    legalComments:'inline',write:false,metafile:true
+  });
+  if(Object.values(result.metafile.outputs).some(output=>output.imports.length))
+    throw new Error('Guest bundle still depends on external modules');
+  return result.outputFiles[0].contents;
+}
 function walk(dir){
   return fs.readdirSync(path.join(root,dir),{withFileTypes:true}).flatMap(entry=>{
     if(entry.isSymbolicLink())throw new Error('Symlinks are not allowed in the site: '+entry.name);
@@ -29,7 +43,7 @@ function build(){
   }
   const hashes={};
   for(const name of files){
-    const content=fs.readFileSync(path.join(root,name)),dest=path.join(output,name);
+    const content=name==='js/guest.js'?guestBundle():fs.readFileSync(path.join(root,name)),dest=path.join(output,name);
     fs.mkdirSync(path.dirname(dest),{recursive:true});fs.writeFileSync(dest,content);
     hashes[name]=createHash('sha256').update(content).digest('hex');
   }
@@ -38,4 +52,4 @@ function build(){
   console.log(JSON.stringify({output:'dist-spark',files:files.length,serverFunctions:false,databaseMigration:false}));
 }
 if(require.main===module){try{build();}catch(error){console.error(error.message);process.exitCode=1;}}
-module.exports={build};
+module.exports={build,guestBundle};

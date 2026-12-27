@@ -19,7 +19,14 @@
     "url": "https://github.com/limondon/bar-kviz-dubna/issues"
   },
   "homepage": "https://github.com/limondon/bar-kviz-dubna#readme",
+  "overrides": {
+    "@firebase/auth": { "undici": "6.29.2" }
+  },
   "devDependencies": {
-    "@playwright/test": "^1.60.0"
+    "@firebase/app": "0.10.13",
+    "@firebase/auth": "1.7.9",
+    "@firebase/database": "1.0.8",
+    "@playwright/test": "^1.60.0",
+    "esbuild": "0.25.12"
   }
 }

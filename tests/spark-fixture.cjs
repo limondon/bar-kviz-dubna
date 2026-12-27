@@ -41,10 +41,11 @@ async function setup(page,{orders={},waiterCalls={},menu2,tables}={}){
       export const orderByChild=key=>({key}),startAt=min=>({min}),endAt=max=>({max}),equalTo=eq=>({eq});
       export const query=(r,...constraints)=>Object.assign({},r,...constraints);
       const manager={email:'manager@1708.local',uid:'staff'},auth={currentUser:manager};
+      export const initializeAuth=()=>auth,indexedDBLocalPersistence={},browserLocalPersistence={},browserSessionPersistence={};
       export const getAuth=()=>auth,signInAnonymously=async()=>{auth.currentUser={uid:'guest'};return{user:auth.currentUser};},signInWithEmailAndPassword=async()=>{auth.currentUser=manager;return{user:manager};};
       export function onAuthStateChanged(a,cb){queueMicrotask(()=>cb(a.currentUser));return ()=>{};}
       const waitingReads=[],initialReads=[];
-      export const get=async r=>{
+      async function waitForBoot(){
         if(window.__waitForParallelBoot&&!window.__parallelBootReleased){
           await new Promise(resolve=>{
             initialReads.push(resolve);
@@ -52,6 +53,10 @@ async function setup(page,{orders={},waiterCalls={},menu2,tables}={}){
           });
         }
         if(window.__databaseReady===false)await new Promise(resolve=>waitingReads.push(resolve));
+      }
+      export const get=async r=>{
+        if(r.path==='menu2')window.__menuReads=(window.__menuReads||0)+1;
+        await waitForBoot();
         return snap(r.path);
       };
       export const increment=n=>({'.sv':{increment:n}});
@@ -67,7 +72,12 @@ async function setup(page,{orders={},waiterCalls={},menu2,tables}={}){
           }));
           listener({val:()=>values});
         };
-        if(!listeners.has(r.path))listeners.set(r.path,new Set());listeners.get(r.path).add(cb);queueMicrotask(()=>cb(snap(r.path)));return ()=>listeners.get(r.path).delete(cb);}
+        if(!listeners.has(r.path))listeners.set(r.path,new Set());listeners.get(r.path).add(cb);
+        if(r.path==='menu2'){
+          window.__menuListeners=(window.__menuListeners||0)+1;
+          waitForBoot().then(()=>cb(snap(r.path)));
+        }else queueMicrotask(()=>cb(snap(r.path)));
+        return ()=>listeners.get(r.path).delete(cb);}
       export async function update(r,values){
         const hasOrder=r.path===''&&Object.keys(values).some(key=>key.startsWith('orders/'));
         if(window.__failCalls&&r.path==='waiterCalls'){window.__failCalls=false;throw new Error('PERMISSION_DENIED');}

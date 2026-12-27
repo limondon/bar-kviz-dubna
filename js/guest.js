@@ -1,6 +1,6 @@
-import{initializeApp}from'https://www.gstatic.com/firebasejs/10.12.0/firebase-app.js';
-import{getDatabase,ref,onValue,push,update,get,runTransaction,forceLongPolling,goOffline,goOnline}from'https://www.gstatic.com/firebasejs/10.12.0/firebase-database.js';
-import{getAuth,signInAnonymously}from'https://www.gstatic.com/firebasejs/10.12.0/firebase-auth.js';
+import{initializeApp}from'https://www.gstatic.com/firebasejs/10.14.1/firebase-app.js';
+import{getDatabase,ref,onValue,push,update,get,runTransaction,forceLongPolling,goOffline,goOnline}from'https://www.gstatic.com/firebasejs/10.14.1/firebase-database.js';
+import{initializeAuth,indexedDBLocalPersistence,browserLocalPersistence,browserSessionPersistence,signInAnonymously}from'https://www.gstatic.com/firebasejs/10.14.1/firebase-auth.js';
 
 const BAR_NAME='Кальянная 1708';
 // Optional fonts must not delay the guest menu or Firebase module startup.
@@ -16,10 +16,21 @@ const fbApp=initializeApp({
   appId:'1:21905205682:web:c2d6935c9b9848a7291cab'
 });
 const bootParams=new URLSearchParams(location.search);
-const useHttps=bootParams.get('connection')==='https';
+const transportKey='bar_guest_https_until';
+const transport=bootParams.get('connection');
+let preferHttps=false;
+try{
+  preferHttps=Number(localStorage.getItem(transportKey))>Date.now();
+  // Consume the hint once. Only a successful connection can renew it.
+  localStorage.removeItem(transportKey);
+}catch{}
+let useHttps=transport==='https'||(!transport&&preferHttps);
+const loading=document.getElementById('screen-loading');
+if(useHttps)loading.dataset.transport='https';
 if(useHttps)forceLongPolling();
 const db=getDatabase(fbApp);
-const auth=getAuth(fbApp);
+// Anonymous guests use the existing session stores without a popup sign-in iframe.
+const auth=initializeAuth(fbApp,{persistence:[indexedDBLocalPersistence,browserLocalPersistence,browserSessionPersistence]});
 
 ;(()=>{let _lt=0,_lx=0,_ly=0;document.addEventListener('touchend',e=>{const t=Date.now();const tc=e.changedTouches[0];const tag=e.target.tagName.toLowerCase();const skip=tag==='button'||tag==='input'||tag==='select'||tag==='textarea'||e.target.closest('button,[data-action]');const dx=tc.clientX-_lx,dy=tc.clientY-_ly;if(!skip&&t-_lt<300&&Math.sqrt(dx*dx+dy*dy)<20)e.preventDefault();_lt=t;_lx=tc.clientX;_ly=tc.clientY;},{passive:false});})();
 let tableNum=null, token=null, sessionId=null,sessionDate=null;
@@ -117,21 +128,37 @@ async function recoverPendingOrder(){
     if(connected&&!wasConnected&&appReady&&readPendingOrder())setTimeout(()=>recoverPendingOrder(),0);
   });
   // Some mobile networks stall WebSockets until the SDK's 30 s health timeout.
-  // Give normal connections a chance, then reconnect once via supported HTTPS
-  // long polling. Pending SDK reads resume on that connection with the same auth.
+  // Reconnect only while access reads are pending, never during a table write.
   if(!useHttps)startupFallbackTimer=setTimeout(()=>{
     if(connected||startupFinished||navigator.onLine===false)return;
+    useHttps=true;
+    loading.dataset.transport='https';
     goOffline(db);forceLongPolling();goOnline(db);
-  },4000);
+  },2000);
   const today=todayStr();
   sessionDate=today;
   const metaKey=today+'_'+tableNum;
   try{
     // These reads are independent; avoid four round trips in series on LTE.
-    const [settingsSnap,tokenSnap,metaSnap,menuSnap]=await Promise.all([
+    // The first stock snapshot is also the initial menu. Buffer updates until
+    // QR access has been verified, including while joining a new visit.
+    let latestMenu,menuError;
+    const menuReady=new Promise((resolve,reject)=>{
+      onValue(ref(db,'menu2'),snap=>{
+        latestMenu=snap.val();
+        if(appReady)loadMenu(latestMenu,true);
+        resolve();
+      },error=>{
+        menuError=error;
+        if(appReady)showInvalid('unavailable');
+        reject(error);
+      });
+    });
+    const [settingsSnap,tokenSnap,metaSnap]=await Promise.all([
       get(ref(db,'quiz_tokens/_settings')),get(ref(db,'quiz_tokens/'+token)),
-      get(ref(db,'tables/'+metaKey)),get(ref(db,'menu2'))
+      get(ref(db,'tables/'+metaKey)),menuReady
     ]);
+    clearTimeout(startupFallbackTimer);
     const settings=settingsSnap.val();
     if(settings&&settings.enabled!==true){showInvalid('disabled');return;}
     const qt=tokenSnap.val();
@@ -141,7 +168,7 @@ async function recoverPendingOrder(){
     let meta=metaSnap.val();
     if(!meta){
       if(!printed){showInvalid();return;}
-      const openedAt=Date.now(),newSid=crypto.randomUUID();
+      const openedAt=Date.now(),newSid=crypto.randomUUID?.()||push(ref(db,'tables')).key;
       // Simultaneous scans join one visit, never replace each other's session.
       const opened=await runTransaction(ref(db,'tables/'+metaKey),current=>current?undefined:{status:'open',openedAt,date:today,tNum:tableNum,token,sid:newSid,autoOpened:true},{applyLocally:false});
       meta=opened.snapshot.val();
@@ -150,39 +177,32 @@ async function recoverPendingOrder(){
     if(meta.status==='closed'){showInvalid('closed');return;}
     if(meta.token!==token&&!printed){showInvalid();return;}
     sessionId=meta.sid||'default';
-    // Load menu once then subscribe
-    loadMenu(menuSnap.val());
+    if(menuError)throw menuError;
+    loadMenu(latestMenu);
     showApp();
     appReady=true;
+    if(useHttps)try{localStorage.setItem(transportKey,String(Date.now()+30*60*1000));}catch{}
     onValue(ref(db,'quiz_tokens/_settings'),snap=>{
       const mode=snap.val();
       if((mode&&mode.enabled!==true)||(qt?.permanent===true&&mode?.enabled!==true))showInvalid('disabled');
     },()=>showInvalid('unavailable'));
-    await recoverPendingOrder();
-    // Real-time menu updates (for stock)
-    onValue(ref(db,'menu2'),snap=>{
-      const raw=snap.val();
-      if(raw){
-        const cats=Array.isArray(raw)?raw:Object.values(raw);
-        menuData=cats.map(c=>({...c,items:Array.isArray(c.items)?c.items:Object.values(c.items||{})}));
-        renderMenu();
-      }
-    });
     // Watch table status
     onValue(ref(db,'tables/'+metaKey),snap=>{
       const m=snap.val();
       if(!m||m.status==='closed'||(m.sid||'default')!==sessionId)showInvalid('closed');
     });
+    await recoverPendingOrder();
   }catch(e){console.error(e);showInvalid('unavailable');}
 })();
 
 // ─── MENU LOAD ───────────────────────────────────────
-function loadMenu(raw){
+function loadMenu(raw,keepCategory=false){
+  menuData=[];
   if(raw){
     const cats=Array.isArray(raw)?raw:Object.values(raw);
     menuData=cats.map(c=>({...c,items:Array.isArray(c.items)?c.items:Object.values(c.items||{})}));
   }
-  activeCat=0;
+  if(!keepCategory||!menuData[activeCat])activeCat=0;
   renderTabs();
   renderMenu();
 }

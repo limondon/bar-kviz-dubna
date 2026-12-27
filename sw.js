@@ -1,4 +1,4 @@
-const CACHE_NAME = 'bar-spark-v28-bill-prices';
+const CACHE_NAME = 'bar-spark-v29-guest-bundle';
 const ASSETS = [
   './',
   'index.html',
