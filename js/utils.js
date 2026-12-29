@@ -1,3 +1,5 @@
+import{isBillOnlyItem}from'./bill-only-items.js';
+
 // ─── DISABLE DOUBLE-TAP ZOOM (iOS Safari) ────────────
 ;(()=>{let _lt=0,_lx=0,_ly=0;document.addEventListener('touchend',e=>{const t=Date.now();const tc=e.changedTouches[0];const tag=e.target.tagName.toLowerCase();const skip=tag==='button'||tag==='input'||tag==='select'||tag==='textarea'||e.target.hasAttribute('onclick')||e.target.closest('button,[onclick]');const dx=tc.clientX-_lx,dy=tc.clientY-_ly;if(!skip&&t-_lt<300&&Math.sqrt(dx*dx+dy*dy)<20)e.preventDefault();_lt=t;_lx=tc.clientX;_ly=tc.clientY;},{passive:false});})();
 
@@ -27,6 +29,7 @@ export function parseItems(text){
 }
 export function aggStatus(items){
   if(!items||!items.length)return'new';
+  items=items.filter(item=>!isBillOnlyItem(item));
   const n=items.length;
   const done=items.filter(i=>i.status==='done').length;
   const ready=items.filter(i=>i.status==='ready').length;
@@ -55,7 +58,10 @@ export function normalizeOrder(o){
     }).filter(Boolean);
   }
   if(!Array.isArray(o.items))o.items=[];
-  o.items.forEach(it=>{if(!it.status)it.status='new';});
+  o.items.forEach(item=>{
+    if(isBillOnlyItem(item))item.status='done';
+    else if(!item.status)item.status='new';
+  });
   o.status=aggStatus(o.items);
   return o;
 }

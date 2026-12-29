@@ -1,5 +1,6 @@
+import{isBillOnlyItem,isHookahCategory}from'./bill-only-items.js';
 import{initializeApp}from'https://www.gstatic.com/firebasejs/10.14.1/firebase-app.js';
-import{getDatabase,ref,onValue,push,update,get,runTransaction,forceLongPolling,goOffline,goOnline}from'https://www.gstatic.com/firebasejs/10.14.1/firebase-database.js';
+import{getDatabase,ref,onValue,push,update,get,increment,runTransaction,forceLongPolling,goOffline,goOnline}from'https://www.gstatic.com/firebasejs/10.14.1/firebase-database.js';
 import{initializeAuth,indexedDBLocalPersistence,browserLocalPersistence,browserSessionPersistence,signInAnonymously}from'https://www.gstatic.com/firebasejs/10.14.1/firebase-auth.js';
 
 const BAR_NAME='Кальянная 1708';
@@ -61,7 +62,7 @@ function optionPrice(item){
   return item.option?parseOption(item.option).price:0;
 }
 function unitPrice(item){
-  return(item.price||0)+addonPrice(item)+optionPrice(item);
+  return(Number(item.price)||0)+addonPrice(item)+optionPrice(item);
 }
 let flashTmr=null;
 
@@ -82,7 +83,10 @@ function setSendStatus(message,tone='error'){
   box.replaceChildren(el);
 }
 function resetPlaceButton(disabled=false,label='ОТПРАВИТЬ ЗАКАЗ'){
-  const btn=document.getElementById('placeBtn');if(!btn)return;btn.disabled=disabled;btn.textContent=label;
+  const btn=document.getElementById('placeBtn');if(!btn)return;
+  btn.dataset.locked=String(disabled);
+  btn.disabled=disabled||!Object.values(cart).some(line=>line.qty>0);
+  btn.textContent=label;
 }
 function restorePendingCart(pending){
   cart=pending.cart&&typeof pending.cart==='object'?pending.cart:{};guestCups=Number(pending.guestCups)||0;
@@ -249,8 +253,10 @@ function canAdd(item,key){
   return s-(cart[key]?.qty||0)>0;
 }
 function iKey(item){return item.id||item.name.trim().toLowerCase().replace(/\s+/g,'_');}
+const isGuestItem=item=>item?.name&&!isBillOnlyItem(item);
+const guestItems=category=>isHookahCategory(category)?[]:(category?.items||[]).filter(isGuestItem);
 function findItem(key){
-  for(const cat of menuData)for(const it of(cat.items||[]))if(iKey(it)===key)return it;
+  for(const cat of menuData)for(const it of guestItems(cat))if(iKey(it)===key)return it;
   return null;
 }
 function hasTeaInCart(){
@@ -261,8 +267,9 @@ function normalizeGuestCups(){if(!hasTeaInCart())guestCups=0;}
 // ─── RENDER TABS ────────────────────────────────────
 function renderTabs(){
   const el=document.getElementById('catTabs');
-  el.innerHTML=menuData.map((c,i)=>
-    `<div class="cat-tab${i===activeCat?' active':''}" data-action="setCat" data-index="${i}">${esc(c.cat)}</div>`
+  if(!guestItems(menuData[activeCat]).length)activeCat=menuData.findIndex(category=>guestItems(category).length);
+  el.innerHTML=menuData.map((c,i)=>guestItems(c).length?
+    `<div class="cat-tab${i===activeCat?' active':''}" data-action="setCat" data-index="${i}">${esc(c.cat)}</div>`:''
   ).join('')+'<div style="width:8px;flex-shrink:0"></div>';
 }
 
@@ -270,11 +277,11 @@ function renderTabs(){
 function renderMenu(){
   const el=document.getElementById('menuList');
   const cat=menuData[activeCat];
-  if(!cat||!cat.items||!cat.items.length){
+  const items=guestItems(cat);
+  if(!items.length){
     el.innerHTML=`<div style="text-align:center;padding:48px 20px;color:var(--muted);">Позиции скоро появятся</div>`;
     return;
   }
-  const items=cat.items;
   const html=[];
   const doneGroups=new Set();
   html.push(`<div class="section-label">${esc(cat.cat)}</div>`);
@@ -450,6 +457,8 @@ function initStickyHeader(){
 // ─── CART SCREEN ────────────────────────────────────
 function renderCartScreen(){
   const entries=Object.entries(cart).filter(([k,v])=>v.qty>0);
+  const place=document.getElementById('placeBtn');
+  if(place.dataset.locked!=='true')place.disabled=!entries.length;
   const subtotal=entries.reduce((s,[k,v])=>s+unitPrice(v)*v.qty,0);
   normalizeGuestCups();
   const cupsHtml=hasTeaInCart()?`<section class="cups-picker" aria-label="Количество кружек">
@@ -500,8 +509,54 @@ async function guestAccessOpen(){
   if(todayStr()!==sessionDate||!meta||meta.status!=='open'||(meta.sid||'default')!==sessionId){showInvalid('closed');return false;}
   return true;
 }
+function reviewCartPrices(raw,entries){
+  const products=new Map();
+  for(const [category,group] of Object.entries(raw||{})){
+    if(isHookahCategory(group))continue;
+    for(const [item,product] of Object.entries(group?.items||{})){
+      if(isGuestItem(product)&&!products.has(iKey(product)))products.set(iKey(product),{category,item,product});
+    }
+  }
+  const changes=[],menuPrices=[];
+  for(const [key,line] of entries){
+    const row=products.get(key);
+    if(!row||row.product.name!==line.name){
+      changes.push('«'+line.name+'» больше нет в меню. Позиция удалена.');
+      delete cart[key];
+      continue;
+    }
+    const before=unitPrice(line),{category,item,product}=row;
+    const price=product.price??0;
+    line.price=Number(price);
+    const check={category,item,name:product.name,price};
+    if(line.option){
+      const label=parseOption(line.option).label;
+      const options=Object.entries(product.options||{});
+      const match=options.find(([,value])=>value===line.option)
+        ||options.find(([,value])=>parseOption(value).label===label);
+      if(!match){
+        changes.push(line.name+' · «'+label+'» больше недоступен. Выберите вариант в меню.');
+        delete cart[key];
+        continue;
+      }
+      [check.optionIndex,line.option]=match;
+      check.option=line.option;
+    }
+    menuPrices.push(check);
+    const after=unitPrice(line);
+    if(before!==after)changes.push(line.name+' · '+fmt(before)+' → '+fmt(after)+' за шт.');
+  }
+  const cats=Array.isArray(raw)?raw:Object.values(raw||{});
+  menuData=cats.map(c=>({...c,items:Array.isArray(c.items)?c.items:Object.values(c.items||{})}));
+  if(!changes.length)return menuPrices;
+  renderTabs();renderMenu();renderCartScreen();updateCartBar();
+  setSendStatus(changes.join(' ')+' Проверьте сумму в корзине перед отправкой.');
+  return null;
+}
+
+let orderSubmitting=false;
 async function placeOrder(){
-  if(!appReady)return;
+  if(!appReady||orderSubmitting)return;
   const entries=Object.entries(cart).filter(([k,v])=>v.qty>0);
   if(!entries.length)return;
   const unresolved=readPendingOrder();
@@ -510,11 +565,14 @@ async function placeOrder(){
     setSendStatus('Заказ не отправлен: нет связи с сервером. Корзина сохранена — попробуйте после восстановления связи.');
     resetPlaceButton(false,'ПОВТОРИТЬ ОТПРАВКУ');return;
   }
+  orderSubmitting=true;
   resetPlaceButton(true,'Отправляем…');
   setSendStatus('Отправляем заказ. Не закрывайте страницу и не нажимайте повторно.','pending');
   let slowTimer=setTimeout(()=>setSendStatus('Заказ всё ещё отправляется. Не закрывайте страницу и не нажимайте повторно.','pending'),7000);
   try{
     if(!await guestAccessOpen())return;
+    const menuPrices=reviewCartPrices((await get(ref(db,'menu2'))).val(),entries);
+    if(!menuPrices)return;
     // Stock conflict check
     const conflicts=[];
     for(const [key,cartItem] of entries){
@@ -563,30 +621,41 @@ async function placeOrder(){
     });
     if(guestCups>0){const cid=Date.now().toString(36)+'_cups';const pl=guestCups===1?'кружка':guestCups<5?'кружки':'кружек';items[cid]={id:cid,name:`${guestCups} ${pl}`,qty:1,status:'new'};};
     const order={
-      id:orderId,table:parseInt(tableNum)||tableNum,
+      id:orderId,table:String(Number(tableNum))===tableNum?Number(tableNum):tableNum,
       items,note,priority:'normal',status:'new',
       createdAt,num:orderNum,date:today,sid:sessionId,source:'guest',total,createdByUid:auth.currentUser.uid
     };
     const pending={orderId,orderNum,createdAt,table:tableNum,token,sid:sessionId,date:sessionDate,cart:JSON.parse(JSON.stringify(cart)),guestCups,note,total,retryable:false};
     savePendingOrder(pending);
     const writes={
+      ['tables/'+sessionDate+'_'+tableNum+'/billRevision']:orderId,
       [`orders/${orderId}`]:order,
-      [`guestReceipts/${auth.currentUser.uid}/${orderId}`]:{orderId,orderNum,table:tableNum,createdAt}
+      [`guestReceipts/${auth.currentUser.uid}/${orderId}`]:{orderId,orderNum,table:tableNum,createdAt,menuPrices,tableKey:sessionDate+'_'+tableNum,sid:sessionId}
     };
     if(!await guestAccessOpen()){clearPendingOrder();return;}
-    stockChanges.forEach(tx=>{writes[tx.path]=(Math.max(0,parseInt(tx.item.stock,10)||0)-tx.qty);});
+    stockChanges.forEach(tx=>{writes[tx.path]=increment(-tx.qty);});
     await update(ref(db),writes);
-    stockChanges.forEach(tx=>{tx.item.stock=writes[tx.path];});
     showAcceptedOrder(pending);
   }catch(e){
     console.error(e);
     const result=await recoverPendingOrder();
+    if(result==='missing'){
+      try{
+        const refreshedEntries=Object.entries(cart).filter(([,line])=>line.qty>0);
+        const menuPrices=reviewCartPrices((await get(ref(db,'menu2'))).val(),refreshedEntries);
+        if(!menuPrices){
+          savePendingOrder({...readPendingOrder(),cart,guestCups});
+          return;
+        }
+      }catch(refreshError){console.error('refresh menu before retry',refreshError);}
+    }
     if(!result){
       setSendStatus('Заказ не отправлен. Корзина сохранена — попробуйте ещё раз.');
       resetPlaceButton(false,'ПОВТОРИТЬ ОТПРАВКУ');
     }
   }finally{
     clearTimeout(slowTimer);
+    orderSubmitting=false;
     const pending=readPendingOrder();
     if(!pending)resetPlaceButton();
     else if(pending.retryable)resetPlaceButton(false,'ПОВТОРИТЬ ОТПРАВКУ');
@@ -679,6 +748,7 @@ document.addEventListener('click',e=>{
   const el=e.target.closest('[data-action]');
   if(!el)return;
   const a=el.dataset.action;
+  if(orderSubmitting&&['addItem','remItem','toggleAddon','selectOption','adjustCups','cQty','openCart','closeCart','newOrder'].includes(a))return;
   if(a==='setCat')setCat(Number(el.dataset.index)||0);
   else if(a==='adjustCups')adjustCups(Number(el.dataset.delta)||0);
   else if(a==='addItem')addItem(el.dataset.key);

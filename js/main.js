@@ -17,7 +17,6 @@ import{openMenuPicker,closeMenuPicker,confirmMenuPicker,switchPickerCat,pickerTo
 import{prepareQuiz,finishQuiz,printAllQr,watchQrControls,renderQrControls}from'./quiz.js';
 import{printTableQr}from'./tables.js';
 import{checkInCall,clearCalls}from'./calls.js';
-import{applyStockDeltas,deductMenuStock}from'./stock.js';
 import{buildQuickTableBtns}from'./render.js';
 import{enableNotifications}from'./notifications.js';
 
@@ -145,7 +144,7 @@ document.addEventListener('click',async e=>{
   if(action==='del'&&oid){await delOrder(oid);return;}
   if(action==='edit'&&oid){openEditModal(oid,btn.dataset.bill==='1');return;}
   if(action==='closeTable'&&date&&tnum&&sid){await closeTable(date,tnum,sid);return;}
-  if(action==='reopenTable'&&date&&tnum){await reopenTable(date,tnum);return;}
+  if(action==='reopenTable'&&date&&tnum){await reopenTable(date,tnum,sid);return;}
   if(action==='renameTable'&&date&&tnum&&sid){await renameTable(date,tnum,sid);return;}
   if(action==='deleteTable'&&date&&tnum&&sid){await deleteTable(date,tnum,sid);return;}
   if(action==='logTable'&&date&&tnum){await logTable(date,tnum);return;}

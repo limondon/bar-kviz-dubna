@@ -16,12 +16,30 @@
     },
     "config": {
       ".read": "auth != null && auth.token.email === 'manager@1708.local'",
-      ".write": "auth != null && auth.token.email === 'manager@1708.local'"
+      ".write": "auth != null && auth.token.email === 'manager@1708.local'",
+      "tableChanges": {
+        "$change": {
+          ".validate": "!data.exists() && newData.hasChildren(['source','status','sid','openedAt','orderChecks']) && (root.child('tables').child(newData.child('source').val()).child('status').val() === newData.child('status').val() || (!root.child('tables').child(newData.child('source').val()).child('status').exists() && newData.child('status').val() === 'missing')) && (root.child('tables').child(newData.child('source').val()).child('sid').val() === newData.child('sid').val() || (!root.child('tables').child(newData.child('source').val()).child('sid').exists() && newData.child('sid').val() === 'default')) && (root.child('tables').child(newData.child('source').val()).child('openedAt').val() === newData.child('openedAt').val() || (!root.child('tables').child(newData.child('source').val()).child('openedAt').exists() && newData.child('openedAt').val() === 0)) && (!newData.child('destination').exists() || !root.child('tables').child(newData.child('destination').val()).exists()) && (root.child('tables').child(newData.child('source').val()).child('billRevision').val() === newData.child('billRevision').val() || (!root.child('tables').child(newData.child('source').val()).child('billRevision').exists() && newData.child('billRevision').val() === ''))",
+          "orderChecks": {
+            "$id": {
+              ".validate": "newData.hasChildren(['date','table','sid']) && root.child('orders').child($id).child('date').val() === newData.child('date').val() && root.child('orders').child($id).child('table').val() === newData.child('table').val() && (root.child('orders').child($id).child('sid').val() === newData.child('sid').val() || (!root.child('orders').child($id).child('sid').exists() && newData.child('sid').val() === 'default')) && (root.child('orders').child($id).child('revision').val() === newData.child('revision').val() || (!root.child('orders').child($id).child('revision').exists() && newData.child('revision').val() === ''))"
+            }
+          },
+          "stockRows": {
+            "$row": {
+              ".validate": "root.child('menu2').child(newData.child('category').val()).child('items').child(newData.child('item').val()).child('name').val() === newData.child('name').val() && root.child('menu2').child(newData.child('category').val()).child('items').child(newData.child('item').val()).child('stock').isNumber()"
+            }
+          }
+        }
+      }
     },
     "tables": {
       ".read": "auth != null",
       "$tableId": {
-        ".write": "auth != null && (auth.token.email === 'manager@1708.local' || (!data.exists() && newData.child('autoOpened').val() === true && newData.child('status').val() === 'open'))"
+        ".write": "auth != null && (auth.token.email === 'manager@1708.local' || (!data.exists() && newData.child('autoOpened').val() === true && newData.child('status').val() === 'open'))",
+        "billRevision": {
+          ".write": "auth != null && newData.isString() && data.parent().child('status').val() === 'open' && !root.child('guestReceipts').child(auth.uid).child(newData.val()).exists() && newData.parent().parent().parent().child('guestReceipts').child(auth.uid).child(newData.val()).child('tableKey').val() === $tableId && (newData.parent().parent().parent().child('guestReceipts').child(auth.uid).child(newData.val()).child('sid').val() === data.parent().child('sid').val() || (!data.parent().child('sid').exists() && newData.parent().parent().parent().child('guestReceipts').child(auth.uid).child(newData.val()).child('sid').val() === 'default'))"
+        }
       }
     },
     "orders": {
@@ -30,7 +48,7 @@
       ],
       ".read": "auth != null && auth.token.email === 'manager@1708.local'",
       "$orderId": {
-        ".write": "auth != null && (auth.token.email === 'manager@1708.local' || (!data.exists() && newData.child('source').val() === 'guest' && newData.child('status').val() === 'new' && (!newData.child('createdByUid').exists() || newData.child('createdByUid').val() === auth.uid)))"
+        ".write": "auth != null && (auth.token.email === 'manager@1708.local' || (!data.exists() && newData.child('source').val() === 'guest' && newData.child('status').val() === 'new' && newData.child('createdByUid').val() === auth.uid && !root.child('guestReceipts').child(auth.uid).child($orderId).exists() && newData.parent().parent().child('guestReceipts').child(auth.uid).child($orderId).child('orderId').val() === $orderId && (!root.child('quiz_tokens/_settings').exists() || root.child('quiz_tokens/_settings/enabled').val() === true)))"
       }
     },
     "staffReceipts": {
@@ -65,7 +83,13 @@
       "$uid": {
         ".read": "auth != null && auth.uid === $uid",
         "$orderId": {
-          ".write": "auth != null && (auth.token.email === 'manager@1708.local' || (auth.uid === $uid && !data.exists() && newData.child('orderId').val() === $orderId && newData.child('orderNum').isNumber() && newData.child('table').exists() && newData.child('createdAt').isNumber()))"
+          ".write": "auth != null && (auth.token.email === 'manager@1708.local' || (auth.uid === $uid && !data.exists() && newData.child('orderId').val() === $orderId && newData.child('orderNum').isNumber() && newData.child('table').exists() && newData.child('createdAt').isNumber()))",
+          "menuPrices": {
+            "$row": {
+              ".validate": "newData.hasChildren(['category','item','name','price']) && root.child('menu2').child(newData.child('category').val()).child('items').child(newData.child('item').val()).child('name').val() === newData.child('name').val() && (root.child('menu2').child(newData.child('category').val()).child('items').child(newData.child('item').val()).child('price').val() === newData.child('price').val() || (!root.child('menu2').child(newData.child('category').val()).child('items').child(newData.child('item').val()).child('price').exists() && newData.child('price').val() === 0)) && (!newData.child('optionIndex').exists() || root.child('menu2').child(newData.child('category').val()).child('items').child(newData.child('item').val()).child('options').child(newData.child('optionIndex').val()).val() === newData.child('option').val())"
+            }
+          },
+          ".validate": "(newData.hasChildren(['tableKey','sid','menuPrices']) && newData.child('tableKey').val() === newData.parent().parent().parent().child('orders').child($orderId).child('date').val() + '_' + newData.child('table').val() && newData.parent().parent().parent().child('tables').child(newData.child('tableKey').val()).child('billRevision').val() === $orderId && newData.parent().parent().parent().child('orders').child($orderId).child('sid').val() === newData.child('sid').val()) || (now < 1798686000000 && !newData.child('tableKey').exists() && !newData.child('sid').exists() && !newData.child('menuPrices').exists() && root.child('tables').child(newData.parent().parent().parent().child('orders').child($orderId).child('date').val() + '_' + newData.child('table').val()).child('status').val() === 'open' && root.child('tables').child(newData.parent().parent().parent().child('orders').child($orderId).child('date').val() + '_' + newData.child('table').val()).child('sid').val() === newData.parent().parent().parent().child('orders').child($orderId).child('sid').val())"
         }
       }
     },

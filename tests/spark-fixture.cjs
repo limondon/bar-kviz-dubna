@@ -57,6 +57,10 @@ async function setup(page,{orders={},waiterCalls={},menu2,tables}={}){
       export const get=async r=>{
         if(r.path==='menu2')window.__menuReads=(window.__menuReads||0)+1;
         await waitForBoot();
+        if(r.key){
+          const values=Object.fromEntries(Object.entries(read(r.path)||{}).filter(([,v])=>r.eq===undefined||v?.[r.key]===r.eq));
+          return {val:()=>clone(values),exists:()=>Object.keys(values).length>0};
+        }
         return snap(r.path);
       };
       export const increment=n=>({'.sv':{increment:n}});
@@ -84,15 +88,37 @@ async function setup(page,{orders={},waiterCalls={},menu2,tables}={}){
         if(window.__failTables&&r.path.startsWith('tables')){window.__failTables=false;throw new Error('Test table write rejected');}
         if(window.__failOrder&&(/^orders\\/[^/]+$/.test(r.path)||(r.path===''&&Object.keys(values).some(key=>/^orders\\/[^/]+$/.test(key))))){window.__failOrder=false;throw new Error('Test rejected write');}
         if(window.__hangOrder&&hasOrder){window.__hangOrder=false;return new Promise(()=>{});}
+        const guard=Object.entries(values).find(([key])=>key.startsWith('config/tableChanges/'))?.[1];
+        if(guard){
+          const race=window.__tableRace||window.__orderRace;
+          if(race){
+            window.__tableRace=window.__orderRace=null;
+            write(race.path,race.value);await window.__syncDb(clone(data));emit();
+            if(race.path.startsWith('orders/'))throw Error('Order changed');
+          }
+          if(window.__failTables||window.__failStatus){
+            window.__failTables=window.__failStatus=false;
+            throw Error('Test visit change rejected');
+          }
+          const table=read('tables/'+guard.source);
+          if((table?.status||'missing')!==guard.status||(table?.sid||'default')!==guard.sid||
+            (table?.openedAt||0)!==guard.openedAt||(table?.billRevision||'')!==guard.billRevision||
+            (guard.destination&&read('tables/'+guard.destination)))throw Error('Visit changed');
+          for(const [id,expected] of Object.entries(guard.orderChecks)){
+            const order=read('orders/'+id);
+            if(!order||order.date!==expected.date||order.table!==expected.table||(order.sid||'default')!==expected.sid||
+              (order.revision||'')!==expected.revision)throw Error('Order changed');
+          }
+        }
         const receipt=Object.entries(values).find(([key])=>key.startsWith('staffReceipts/'));
         if(receipt){
           if(window.__staffRace){const race=window.__staffRace;delete window.__staffRace;write(race.path,race.value);await window.__syncDb(clone(data));emit();}
           const [key,v]=receipt,table=read('tables/'+v.tableKey);
           if(read(key)||(table?.status||'missing')!==v.previousStatus||(table?.sid||'default')!==v.previousSid||(table?.openedAt||0)!==v.previousOpenedAt)throw Error('Visit changed');
-          for(const [path,value]of Object.entries(values))if(value?.['.sv']){
-            const stock=Number(read(path))+value['.sv'].increment;
-            if(stock<0)throw Error('Stock exhausted');values[path]=stock;
-          }
+        }
+        for(const [path,value]of Object.entries(values))if(value?.['.sv']){
+          const stock=Number(read([r.path,path].filter(Boolean).join('/')))+value['.sv'].increment;
+          if(stock<0)throw Error('Stock exhausted');values[path]=stock;
         }
         for(const [key,value]of Object.entries(values))write([r.path,key].filter(Boolean).join('/'),value);
         await window.__syncDb(clone(data));emit();

@@ -6,7 +6,9 @@ const vm = require('vm');
 const root = path.resolve(__dirname, '..');
 
 function loadUtilsPriceHelpers() {
-  const src = fs.readFileSync(path.join(root, 'js', 'utils.js'), 'utf8')
+  const billOnly = fs.readFileSync(path.join(root, 'js', 'bill-only-items.js'), 'utf8');
+  const utils = fs.readFileSync(path.join(root, 'js', 'utils.js'), 'utf8').replace(/^import[^\n]*\n/, '');
+  const src = (billOnly + '\n' + utils)
     .replace(/export const /g, 'const ')
     .replace(/export async function /g, 'async function ')
     .replace(/export function /g, 'function ');

@@ -201,3 +201,73 @@ test('an unacknowledged transfer can be hidden without blocking the rest of the 
   await page.clock.runFor(60000);
   expect(Object.keys(env.data().config.evotor.v1.transfers[date()])).toHaveLength(1);expect(env.errors).toEqual([]);
 });
+
+test('paid mixed bill matches Evotor while tea remains deliverable and cups stay free',async({page})=>{
+  const one=order({h:{name:'Кальян классический',qty:1,price:1300,status:'done'},
+    t:{name:'Сенча + лимон',qty:1,price:350,status:'ready'},cups:{name:'2 кружки',qty:1,status:'done'}},{status:'ready'});
+  const env=await setup(page,{orders:{one}});
+  await show(page);
+  await page.locator('[data-cash-send]').click();
+  await expect(page.locator('.cash-transfer-status')).toContainText('Передан');
+  const [record]=Object.values(env.data().config.evotor.v1.transfers[date()]);
+  const rows=JSON.parse(record.canonical)[4];
+  expect(rows.map(row=>row.slice(3,6))).toEqual([['Кальян классический',1,130000],['Сенча + лимон',1,35000]]);
+  await page.locator('[data-cash-close]').click();
+  await page.locator('.btn-pay').click();
+  const msg=page.locator('#confirmMsg');
+  await expect(msg).toContainText('Осталось отнести');
+  await expect(msg).toContainText('Сенча + лимон × 1');
+  await expect(msg).toContainText('1 650 ₽');
+  await expect(msg).not.toContainText('отличается');
+  await page.locator('#confirmOkBtn').click();
+  await expect.poll(()=>env.data().tables[date()+'_1'].status).toBe('closed');
+  expect(env.data().orders.one.items.t.status).toBe('ready');
+  await page.evaluate(()=>sw('done'));
+  await page.locator('#closedTablesList .tb-header').click();
+  const summary=page.locator('#closedTablesList .tb-summary');
+  await expect(summary.locator('.sum-total .sum-tot')).toHaveText('1650₽');
+  await expect(summary).toContainText('Осталось отнести');
+  await expect(summary).not.toContainText('кружки');
+  await page.evaluate(()=>sw('queue'));
+  await expect(page.locator('#qList')).toContainText('Счёт оплачен');
+  await expect(page.locator('#qList [data-action=edit],#qList [data-action=del]')).toHaveCount(0);
+  await page.locator('[data-action=deliver][data-iid=t]').first().click();
+  await expect.poll(()=>env.data().orders.one.items.t.status).toBe('done');
+  await page.evaluate(()=>sw('done'));
+  await expect(summary).not.toContainText('Осталось отнести');
+  await expect(summary.locator('.sum-total .sum-tot')).toHaveText('1650₽');
+  expect(Object.values(env.data().config.evotor.v1.transfers[date()])).toEqual([record]);
+  expect(env.errors).toEqual([]);
+});
+
+test('a later addition warns about the earlier transfer and cancelling leaves the table open',async({page})=>{
+  const env=await setup(page,{orders:{one:order({a:{name:'Вода',qty:1,price:100,status:'done'}})}});
+  await show(page);
+  await page.locator('[data-cash-send]').click();
+  await expect(page.locator('.cash-transfer-status')).toContainText('Передан');
+  await page.locator('[data-cash-close]').click();
+  const late=order({b:{name:'Чай',qty:1,price:300,status:'new'}},{id:'late',num:2,status:'new'});
+  await page.evaluate(late=>window.__remoteSet('orders/late',late),late);
+  await expect(page.locator('#tablesBillList .sum-total .sum-tot')).toHaveText('400₽');
+  await page.locator('.btn-pay').click();
+  await expect(page.locator('#confirmMsg')).toContainText('отличается от последней передачи');
+  await expect(page.locator('#confirmMsg')).toContainText('400 ₽');
+  await page.evaluate(()=>closeConfirmModal());
+  expect(env.data().tables[date()+'_1'].status).toBe('open');
+  expect(env.data().orders.one.settlement).toBeUndefined();
+});
+
+test('estimated prices in a paid visit stay fixed when the menu price changes',async({page})=>{
+  const env=await setup(page,{orders:{one:order({a:{name:'Вода',qty:2,status:'done'}})}});
+  await staff(page);
+  await page.evaluate(date=>{void closeTable(date,'1','session');},date());
+  await expect(page.locator('#confirmMsg')).toContainText('взята цена меню');
+  await page.locator('#confirmOkBtn').click();
+  await expect.poll(()=>env.data().tables[date()+'_1'].status).toBe('closed');
+  await page.evaluate(async()=>{await window.__remoteSet('menu2/0/items/0/price',250);sw('done');});
+  await page.locator('#closedTablesList .tb-header').click();
+  await expect(page.locator('#closedTablesList .sum-total .sum-tot')).toHaveText('200₽');
+  await page.evaluate(()=>sw('stats'));
+  await expect(page.locator('.stats-revenue-amount')).toHaveText('200 ₽');
+  expect(env.errors).toEqual([]);
+});

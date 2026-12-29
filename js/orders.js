@@ -1,5 +1,6 @@
+import{activeVisit,commitVisitChange,visitChanged}from'./visit-writes.js';
 import{S}from'./state.js';
-import{db,get,increment,ref,push,update,remove,runTransaction}from'./firebase.js';
+import{db,get,increment,ref,push,update,runTransaction}from'./firebase.js';
 
 function logDelivery(o,it){
   const key=push(ref(db,'config/deliveryLog')).key;
@@ -7,16 +8,21 @@ function logDelivery(o,it){
   update(ref(db,'config/deliveryLog/'+key),entry).catch(e=>console.error('logDelivery',e));
 }
 import{parseItems,normalizeOrder,aggStatus,esc,escAttr,fl,showConfirm,todayStr,lockScroll,unlockScroll,itemKey}from'./utils.js';
-import{applyStockDeltas,staffStockWrites}from'./stock.js';
+import{staffStockWrites}from'./stock.js';
 import{genToken}from'./tables.js';
 import{buildQuickTableBtns,isInstantItem,renderAll}from'./render.js';
 import{nextOrderNum}from'./counters.js';
 import{isCashCup}from'./cash-bill.js';
 import{savedMenuPrice}from'./menu.js';
+import{isBillOnlyItem,isHookahCategory}from'./bill-only-items.js';
 
 function withOrderPrice(item){
   const price=savedMenuPrice(item.name);
-  return price===null?item:{...item,price};
+  const name=item.name.trim().toLowerCase();
+  const billOnly=isBillOnlyItem(item)||S.BUILTIN_MENU_LIVE.some(category=>
+    isHookahCategory(category)&&category.items?.some(product=>product?.name?.trim().toLowerCase()===name));
+  const priced=price===null?item:{...item,price};
+  return billOnly?{...priced,billOnly:true,status:'done',doneAt:Date.now()}:priced;
 }
 
 // ─── ADD ORDER ────────────────────────────────────────
@@ -59,7 +65,10 @@ async function saveStaffOrder(tNum,rawItems,items,note,prio){
     const sid=newVisit?id:(meta.sid||'default');
     const itemsObj=Object.fromEntries(items.map(it=>[it.id,it]));
     const {writes,stockRows}=staffStockWrites(items,increment);
-    writes['orders/'+id]={id,table:tNum,items:itemsObj,note,priority:prio,status:'new',createdAt:now,num,date,sid,source:'staff'};
+    writes['tables/'+tableKey+'/billRevision']=id;
+    const status=aggStatus(items);
+    writes['orders/'+id]={id,table:tNum,items:itemsObj,note,priority:prio,status,createdAt:now,num,date,sid,source:'staff',
+      ...(status==='done'?{doneAt:now}:{})};
     writes['staffReceipts/'+id]={num,tableKey,sid,stockRows,previousStatus:meta?.status||'missing',previousSid:meta?.sid||'default',previousOpenedAt:meta?.openedAt||0};
     if(newVisit){
       const path='tables/'+tableKey+'/';
@@ -174,7 +183,7 @@ async function saveLineStatuses(o,changes){
         if(status==='done')it.doneAt=now;
       }
       const status=aggStatus(current.items);
-      const next={...raw,items:itemsToDbObject(current.items),status};
+      const next={...raw,items:itemsToDbObject(current.items),status,revision:push(ref(db,'orders')).key};
       if(status==='done')next.doneAt=now;else delete next.doneAt;
       return next;
     },{applyLocally:false});
@@ -220,33 +229,37 @@ export async function waiterDeliverAll(orderId){
 
 export async function reopenOrder(id){
   const o=S.orders.find(x=>x.id===id);if(!o)return;
-  await saveLineStatuses(o,o.items.map(item=>({item,status:'new'})));
+  await saveLineStatuses(o,o.items.filter(item=>!isBillOnlyItem(item)).map(item=>({item,status:'new'})));
+}
+
+async function editableVisit(order){
+  const key=order.date+'_'+order.table;
+  const meta=(await get(ref(db,'tables/'+key))).val();
+  if(!activeVisit(meta,order.sid))throw Error('Счёт закрыт или стол уже занят другими гостями. Проверьте посещение.');
+  return {key,meta};
 }
 
 export async function delOrder(id){
-  const o=S.orders.find(x=>x.id===id);
-  const ok=await showConfirm('🗑 Удалить заказ?',`Заказ #${o?.num||'?'} будет удалён безвозвратно.`);
-  if(!ok)return;
-  let stockReturned=false;
+  const order=S.orders.find(o=>o.id===id);
+  if(!order||pendingOrders.has(id))return;
+  pendingOrders.add(id);
   try{
-    if(o&&Array.isArray(o.items)){
-      await applyStockDeltas(o.items.map(it=>({name:it.name,delta:-it.qty})));
-      stockReturned=true;
-    }
-    await remove(ref(db,'orders/'+id));
-  }catch(e){
-    if(stockReturned&&o&&Array.isArray(o.items)){
-      await applyStockDeltas(o.items.map(it=>({name:it.name,delta:it.qty}))).catch(err=>console.error('stock rollback failed:',err));
-    }
-    console.error('delOrder error:',e);
-    fl('fInfo','❌ Ошибка удаления: '+(e?.message||e));
-  }
+    if(!await showConfirm('🗑 Удалить заказ?','Заказ #'+order.num+' будет удалён. Товары вернутся на склад.','УДАЛИТЬ'))return;
+    const visit=await editableVisit(order);
+    const current=S.orders.find(o=>o.id===id);
+    if(!current||editVersion(current)!==editVersion(order))throw Error(visitChanged);
+    await commitVisitChange({...visit,orders:[[id,order]],writes:{['orders/'+id]:null},
+      stock:order.items.map(item=>({name:item.name,qty:-Number(item.qty)}))});
+    fl('fOk','Заказ #'+order.num+' удалён');
+  }catch(error){
+    fl('fErr','Удаление не подтверждено. '+error.message);
+  }finally{pendingOrders.delete(id);}
 }
 
 // ─── EDIT ORDER MODAL ─────────────────────────────────
 let _editItems=[];
 let _editVersion='';
-const editVersion=o=>JSON.stringify([itemsToDbObject(o.items),o.note||'',o.priority||'normal']);
+const editVersion=o=>JSON.stringify([o.date,o.table,o.sid,o.revision,itemsToDbObject(o.items),o.note||'',o.priority||'normal']);
 
 function buildStockDeltas(beforeItems,afterItems){
   const map=new Map();
@@ -284,10 +297,6 @@ function orderSnapshot(o){
     editedBy:S.role||'unknown'
   };
 }
-async function rollbackStockDeltas(stockDeltas){
-  if(stockDeltas.length)await applyStockDeltas(stockDeltas.map(it=>({name:it.name,delta:-it.delta})));
-}
-
 export function openEditModal(orderId,billMode=false){
   const o=S.orders.find(x=>x.id===orderId);if(!o)return;
   const doneItems=(o.items||[]).filter(it=>it.status==='done');
@@ -300,11 +309,11 @@ export function openEditModal(orderId,billMode=false){
   const sub=document.getElementById('editSub');
   let itemsToEdit;
   if(billMode){
-    sub.innerHTML=`Заказ #${esc(o.num)} · Стол ${esc(o.table)}<br><span class="edit-sub-accent">📋 Правка чека — позиции сохранятся как доставленные</span>`;
+    sub.innerHTML=`Заказ #${esc(o.num)} · Стол ${esc(o.table)}<br><span class="edit-sub-accent">📋 Правка счёта. Статусы сохранённых позиций сохранятся.</span>`;
     itemsToEdit=(o.items||[]);
   } else {
     itemsToEdit=activeItems;
-    if(doneItems.length)sub.innerHTML=`Заказ #${esc(o.num)} · Стол ${esc(o.table)}<br><span class="edit-sub-muted">✅ Доставлено: ${doneItems.map(it=>esc(it.qty)+'× '+esc(it.name)).join(', ')}</span>`;
+    if(doneItems.length)sub.innerHTML=`Заказ #${esc(o.num)} · Стол ${esc(o.table)}<br><span class="edit-sub-muted">В счёте: ${doneItems.map(it=>esc(it.qty)+'× '+esc(it.name)).join(', ')}</span>`;
     else sub.textContent='Заказ #'+o.num+' · Стол '+o.table;
   }
   renderEditItemsList(itemsToEdit.map(it=>({...it})));
@@ -350,30 +359,28 @@ export async function saveEditOrder(){
   const rawItems=document.getElementById('editItems').value.trim();
   const note=document.getElementById('editNote').value.trim();
   const prio=document.getElementById('editPriority').value;
-  if(!rawItems){fl('fInfo','Введите позиции!');return;}
   const originalItems=Array.isArray(o.items)?o.items:[];
   const billMode=S.editBillMode,expectedVersion=_editVersion,orderId=o.id;
+  if(!rawItems){
+    if(billMode&&originalItems.length&&originalItems.every(isBillOnlyItem)){
+      closeEditModal();
+      await delOrder(orderId);
+    }else fl('fInfo','Введите позиции!');
+    return;
+  }
   // Keep IDs, prices, modifiers and progress of unchanged editor rows.
   const parsed=parseItems(rawItems);
   const editorRows=_editItems.filter(it=>it.name.trim());
   const editedItems=parsed.flatMap((it,i)=>{
     const source=originalItems.find(old=>lineKey(old)===lineKey(editorRows[i]||{}));
-    if(source&&source.name===it.name&&Number(source.qty)===it.qty)return {...source,...(billMode?{status:'done',doneAt:source.doneAt||Date.now()}:{})};
-    if(source&&source.name===it.name){
-      if(!billMode&&it.qty>Number(source.qty)&&['making','ready'].includes(source.status)){
-        // Keep the started batch intact; only the added quantity needs preparation.
-        // Do not copy its database key or progress timestamps onto the new line.
-        const extra={...source,id:it.id,qty:it.qty-Number(source.qty),status:'new'};
-        delete extra._fbKey;delete extra.makingAt;delete extra.readyAt;delete extra.doneAt;
-        return [{...source},extra];
-      }
-      const changed={...source,qty:it.qty,status:billMode?'done':'new'};
-      delete changed.makingAt;delete changed.readyAt;delete changed.doneAt;
-      if(billMode)changed.doneAt=Date.now();
-      return changed;
+    if(!source||source.name!==it.name)return withOrderPrice(it);
+    if(Number(source.qty)===it.qty)return source;
+    if(it.qty>Number(source.qty)&&['making','ready'].includes(source.status)){
+      // Preserve the started batch and send only the additional quantity to the queue.
+      const {_fbKey,makingAt,readyAt,doneAt,...extra}=source;
+      return [source,{...extra,id:it.id,qty:it.qty-Number(source.qty),status:'new'}];
     }
-    const added=withOrderPrice(it);
-    return billMode?{...added,status:'done',doneAt:Date.now()}:added;
+    return {...source,qty:it.qty};
   });
   let mergedItems,stockDeltas;
   if(billMode){
@@ -385,22 +392,22 @@ export async function saveEditOrder(){
     stockDeltas=buildStockDeltas(originalItems.filter(it=>it.status!=='done'),editedItems);
   }
   const itemsObj=itemsToDbObject(mergedItems);
-  let stockApplied=false;
   pendingOrders.add(orderId);
   try{
-    if(stockDeltas.length){await applyStockDeltas(stockDeltas);stockApplied=true;}
-    const snapshot=orderSnapshot(o);
-    const result=await runTransaction(ref(db,'orders/'+orderId),raw=>{
-      if(!raw||editVersion(normalizeOrder({...raw}))!==expectedVersion)return;
-      const status=aggStatus(mergedItems);
-      const next={...raw,items:itemsObj,note,priority:prio,status,history:{...raw.history,[snapshot.editedAt]:snapshot}};
-      if(status==='done')next.doneAt=raw.doneAt||Date.now();else delete next.doneAt;
-      return next;
-    },{applyLocally:false});
-    if(!result.committed)throw new Error('Заказ изменился. Закрой правку и открой заказ заново.');
+    const visit=await editableVisit(o);
+    const raw=(await get(ref(db,'orders/'+orderId))).val();
+    if(!raw||editVersion(normalizeOrder({...raw}))!==expectedVersion)throw Error('Заказ изменился. Откройте его заново.');
+    const snapshot=orderSnapshot(o),status=aggStatus(mergedItems);
+    const next={...raw,items:itemsObj,note,priority:prio,status,revision:push(ref(db,'orders')).key,
+      history:{...raw.history,[snapshot.editedAt]:snapshot}};
+    if(status==='done')next.doneAt=raw.doneAt||Date.now();else delete next.doneAt;
+    const paidItems=mergedItems.filter(item=>!isCashCup(item.name));
+    if(paidItems.every(item=>item.price!=null))next.total=paidItems.reduce((sum,item)=>sum+Math.round(item.price*100)*item.qty,0)/100;
+    else delete next.total;
+    await commitVisitChange({...visit,orders:[[orderId,raw]],writes:{['orders/'+orderId]:next},
+      stock:stockDeltas.map(({name,delta})=>({name,qty:delta}))});
     closeEditModal();fl('fOk','✅ Заказ #'+o.num+' обновлён');
   }catch(e){
-    if(stockApplied)await rollbackStockDeltas(stockDeltas).catch(err=>console.error('stock rollback failed:',err));
     console.error('saveEditOrder error:',e);
     fl('fInfo','❌ Ошибка: '+e.message);
   }finally{pendingOrders.delete(orderId);}

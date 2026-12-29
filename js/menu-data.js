@@ -1,8 +1,13 @@
+import{isHookahCategory}from'./bill-only-items.js';
+
 // Staff services are available in the order picker and cash settings only.
 export function staffOrderMenu(menu){
   const name='Кальян классический';
   if(menu.some(category=>category.items?.some(item=>item?.name===name)))return menu;
-  return [...menu,{cat:'Кальяны',items:[{name,price:1300}]}];
+  const classic={name,price:1300};
+  const category=menu.find(group=>isHookahCategory(group)&&!group.hidden);
+  if(!category)return [...menu,{cat:'Кальяны',items:[classic]}];
+  return menu.map(group=>group===category?{...group,items:[...(group.items||[]),classic]}:group);
 }
 
 export const BUILTIN_MENU=[

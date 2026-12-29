@@ -1,10 +1,12 @@
 import{visitPricePending}from'./bill-prices.js';
 import{S}from'./state.js';
-import{db,ref,update,fbUpdate,push,runTransaction}from'./firebase.js';
-import{todayStr,dateLbl,shiftDS,fmt,fmt2,esc,escAttr,pl,fl,showConfirm,lockScroll,unlockScroll,itemKey,itemExtraPrice}from'./utils.js';
+import{db,ref,update,push,runTransaction,get,query,orderByChild,equalTo}from'./firebase.js';
+import{todayStr,dateLbl,shiftDS,fmt,fmt2,esc,escAttr,pl,fl,showConfirm,lockScroll,unlockScroll,itemKey,itemExtraPrice,normalizeOrder,aggStatus}from'./utils.js';
 import{BUILTIN_MENU}from'./menu-data.js';
 import{nextOrderNum}from'./counters.js';
-import{applyStockDeltas}from'./stock.js';
+import{commitVisitChange,visitChanged}from'./visit-writes.js';
+import{buildSettlementBill,cashPath,isCashCup}from'./cash-bill.js';
+import{savedMenuPrice}from'./menu.js';
 import{permanentQrTokens,qrUrl,printQrCards}from'./qr.js';
 
 // ─── DATE NAV STATE ──────────────────────────────────
@@ -80,43 +82,98 @@ export async function autoCloseExpiredTables(now=Date.now()){
   }));
 }
 
-export async function closeTable(date,tNum,sid){
-  const k=tKey(date,tNum),expected=S.tablesMeta[k];
-  const sessionId=sid||expected?.sid||'default',openedAt=expected?.openedAt;
-  const ok=await showConfirm(`💳 Закрыть стол ${tNum}?`,'Отметить как оплачен.','ЗАКРЫТЬ / ОПЛАЧЕН');
-  if(!ok)return;
-  if(visitPricePending(date,tNum,sessionId)){fl('fInfo','Идёт пересчёт цен. Повторите закрытие после обновления суммы.');return;}
-  const closedAt=Date.now();
-  try{
-    const saved=await runTransaction(ref(db,'tables/'+k),current=>{
-      if(!current||(current.sid||'default')!==sessionId||current.openedAt!==openedAt)return;
-      const m=current,sessions=[...(m.closedSessions||[])];
-      if(m.status==='closed'&&sessions.some(s=>s.sid===sessionId))return m;
-      sessions.push({sid:sessionId,closedAt,openedAt:m.openedAt});
-      const next={...m,status:'closed',closedAt,closedSessions:sessions};
-      delete next.autoClosed;
-      return next;
-    },{applyLocally:false});
-    if(!saved.committed){fl('fInfo','Посещение изменилось. Откройте актуальный счёт стола.');return;}
-    S.tablesMeta[k]=saved.snapshot.val();
-    renderTables();renderClosed();fl('fOk','✅ Стол '+tNum+' закрыт');
-  }catch(e){
-    console.error('closeTable',e);
-    renderTables();renderClosed();fl('fErr','❌ Не удалось закрыть стол. Проверьте соединение и повторите.');
-  }
+// A reopened visit may still have the settlement from its previous closure.
+export function settledLines(order){
+  const meta=S.tablesMeta[tKey(order.date,order.table)],sid=order.sid||'default';
+  if(!meta||!order.settlement?.closedAt)return null;
+  const current=(meta.sid||'default')===sid;
+  const visit=current?meta:meta.closedSessions?.find(entry=>entry.sid===sid);
+  if(!visit||visit.autoClosed||(current&&meta.status!=='closed')||visit.closedAt!==order.settlement.closedAt)return null;
+  // Firebase omits empty arrays for orders containing only cups.
+  return order.settlement.lines||[];
 }
 
-export async function reopenTable(date,tNum){
+function pendingLines(items){
+  return summarizeTableItems(items.filter(item=>item.status!=='done'));
+}
+
+function visitSignature(orders){
+  return JSON.stringify(orders.map(order=>[order.id,order.revision,order.items.map(item=>
+    [item._fbKey,item.name,item.qty,item.price,item.status])]).sort(([a],[b])=>a.localeCompare(b)));
+}
+
+async function ordersForDate(date){
+  const snapshot=await get(query(ref(db,'orders'),orderByChild('date'),equalTo(date)));
+  return snapshot.val()||{};
+}
+
+async function paymentPrompt(bill,orders){
+  const transfer=(await get(ref(db,cashPath+'/'+bill.date+'/'+bill.id))).val();
+  const amount=(bill.total/100).toLocaleString('ru-RU')+' ₽';
+  const lines=['Полный счёт — '+amount+'.'];
+  if(transfer&&transfer.state!=='cleared'&&transfer.digest!==bill.digest){
+    lines.push('Состав отличается от последней передачи на Эвотор. Сверьте позиции и сумму с чеком кассы.');
+  }
+  if(bill.estimated)lines.push('Для позиций без сохранённой цены взята цена меню.');
+  const pending=pendingLines(orders.flatMap(order=>order.items));
+  if(pending.length){
+    lines.push('Осталось отнести',...pending.map(row=>'• '+row.name+' × '+row.qty),
+      'Эти позиции останутся в очереди до выдачи.');
+  }
+  lines.push(bill.total?'Подтвердите, что получили '+amount+'.':'В счёте нет платных позиций. Закрыть стол без оплаты?');
+  return showConfirm('💳 Закрыть стол '+bill.table+'?',lines.join('\n'),bill.total?'ОПЛАЧЕНО · '+amount:'ЗАКРЫТЬ БЕЗ ОПЛАТЫ');
+}
+
+const closingVisits=new Set();
+export async function closeTable(date,tNum,sid){
+  const key=tKey(date,tNum),expected=S.tablesMeta[key];
+  const sessionId=sid||expected?.sid||'default';
+  const visible=S.orders.filter(o=>o.date===date&&String(o.table)===String(tNum)&&(o.sid||'default')===sessionId);
+  if(!expected||expected.status!=='open'||(expected.sid||'default')!==sessionId){fl('fInfo',visitChanged);return;}
+  if(visitPricePending(date,tNum,sessionId)){fl('fInfo','Идёт пересчёт цен. Повторите закрытие после обновления суммы.');return;}
+  if(closingVisits.has(key))return;
+  closingVisits.add(key);
+  try{
+    const bill=await buildSettlementBill({date,table:tNum,sid:sessionId,orders:visible,priceFor:savedMenuPrice});
+    if(!await paymentPrompt(bill,visible))return;
+    const meta=(await get(ref(db,'tables/'+key))).val();
+    if(!meta||meta.status!=='open'||(meta.sid||'default')!==sessionId||meta.openedAt!==expected.openedAt||
+      meta.billRevision!==expected.billRevision)throw Error(visitChanged);
+    const selected=visitOrders(await ordersForDate(date),tNum,sessionId);
+    const fresh=selected.map(([id,raw])=>normalizeOrder({...raw,id}));
+    if(visitSignature(visible)!==visitSignature(fresh)||visitPricePending(date,tNum,sessionId))throw Error(visitChanged);
+    const confirmed=await buildSettlementBill({date,table:tNum,sid:sessionId,orders:fresh,priceFor:savedMenuPrice});
+    if(confirmed.digest!==bill.digest)throw Error(visitChanged);
+
+    const closedAt=Date.now(),path='tables/'+key+'/';
+    const sessions=(meta.closedSessions||[]).filter(visit=>visit.sid!==sessionId);
+    sessions.push({sid:sessionId,closedAt,...(meta.openedAt?{openedAt:meta.openedAt}:{})});
+    const writes={[path+'status']:'closed',[path+'closedAt']:closedAt,[path+'autoClosed']:null,[path+'closedSessions']:sessions};
+    // Keep prices in staff-only order records. Serving a drink only changes its live status.
+    for(const [id] of selected)writes['orders/'+id+'/settlement']={closedAt,lines:[]};
+    for(const [id,,productId,name,qty,kopecks] of bill.rows){
+      writes['orders/'+id+'/settlement'].lines.push({productId,name,qty,price:kopecks/100});
+    }
+    await commitVisitChange({key,meta,orders:selected,writes});
+    fl('fOk','✅ Стол '+tNum+' закрыт');
+  }catch(error){
+    if(error.message===visitChanged){fl('fInfo',visitChanged);return;}
+    fl('fErr','Не удалось закрыть стол. '+error.message);
+  }finally{closingVisits.delete(key);}
+}
+
+export async function reopenTable(date,tNum,requestedSid){
   const key=tKey(date,tNum),token=genToken(),openedAt=Date.now();
   try{
     const saved=await runTransaction(ref(db,'tables/'+key),current=>{
       if(!current)return;
       const sid=current.sid||'default';
+      if(current.status!=='closed'||(requestedSid&&requestedSid!==sid))return;
       const next={...current,status:'open',openedAt,token,closedSessions:(current.closedSessions||[]).filter(s=>s.sid!==sid)};
       delete next.closedAt;delete next.autoClosed;
       return next;
     },{applyLocally:false});
-    if(!saved.committed)throw new Error('Table reopen was not committed');
+    if(!saved.committed){fl('fInfo','У стола уже другое посещение. Проверьте текущий счёт.');return;}
     S.tablesMeta[key]=saved.snapshot.val();
     renderTables();renderClosed();fl('fOk','↩ Стол '+tNum+' переоткрыт — постоянный QR тот же');
   }catch(e){console.error('reopenTable',e);fl('fErr','❌ Не удалось переоткрыть стол. Проверьте соединение и повторите.');}
@@ -153,48 +210,87 @@ export async function renameTable(date,oldTNum,sid){
   if(overlay){openRenameModal(oldTNum,async(newTNum)=>{await doRenameTable(date,oldTNum,sid,newTNum);});}
   else{const val=(window.prompt('Новое название стола (сейчас: '+oldTNum+'):',oldTNum)||'').trim().toUpperCase();if(val&&val!==String(oldTNum))await doRenameTable(date,oldTNum,sid,val);}
 }
-export async function doRenameTable(date,oldTNum,sid,newTNum){
-  if(!newTNum||newTNum===String(oldTNum))return;
-  const upd={};
-  S.orders.forEach(o=>{
-    const oSid=o.sid||'default';
-    if(o.date===date&&String(o.table)===String(oldTNum)&&oSid===sid){upd[`orders/${o.id}/table`]=newTNum;o.table=newTNum;}
-  });
-  const oldKey=tKey(date,oldTNum),newKey=tKey(date,newTNum);
-  if(S.tablesMeta[oldKey]){
-    S.tablesMeta[newKey]={...S.tablesMeta[oldKey],tNum:newTNum};
-    delete S.tablesMeta[oldKey];
-    upd[`tables/${oldKey}`]=null;upd[`tables/${newKey}`]=S.tablesMeta[newKey];
-  }
-  await update(ref(db),upd);
-  renderTables();renderClosed();fl('fOk',`✅ Стол ${oldTNum} → ${newTNum}`);
-}
-export async function deleteTable(date,tNum,sid){
-  const tOrders=S.orders.filter(o=>o.date===date&&String(o.table)===String(tNum)&&(o.sid||'default')===sid);
-  const ok=await showConfirm(`🗑 Удалить стол ${tNum}?`,`Будет удалено ${tOrders.length} ${pl(tOrders.length,'заказ','заказа','заказов')}.`);
-  if(!ok)return;
-  const stockDeltas=[];
-  tOrders.forEach(o=>(o.items||[]).forEach(it=>stockDeltas.push({name:it.name,delta:-it.qty})));
-  if(stockDeltas.length)await applyStockDeltas(stockDeltas);
-  const upd={};
-  tOrders.forEach(o=>{upd[`orders/${o.id}`]=null;});
-  const k=tKey(date,tNum);upd[`tables/${k}`]=null;delete S.tablesMeta[k];
-  await update(ref(db),upd);
-  S.orders=S.orders.filter(o=>!(o.date===date&&String(o.table)===String(tNum)&&(o.sid||'default')===sid));
-  renderTables();renderClosed();
-  if(window.renderAll)window.renderAll();
-  fl('fOk',`🗑 Стол ${tNum} удалён`);
+function visitOrders(orders,tNum,sid){
+  return Object.entries(orders||{}).filter(([,order])=>String(order.table)===String(tNum)&&(order.sid||'default')===sid);
 }
 
+function visitAfterRemoval(meta,sid,orders){
+  const closedSessions=(meta.closedSessions||[]).filter(visit=>visit.sid!==sid&&visitOrders(orders,meta.tNum,visit.sid).length);
+  const previous=closedSessions[closedSessions.length-1];
+  if(!previous)return null;
+  return {date:meta.date,tNum:meta.tNum,status:'closed',token:genToken(),...previous,closedSessions};
+}
+
+async function changeTableVisit(date,tNum,sid,newTNum,expectedSignature){
+  const key=tKey(date,tNum);
+  const destination=newTNum?tKey(date,newTNum):null;
+  // Read the revision first so that a new order during the query invalidates this write.
+  const meta=(await get(ref(db,'tables/'+key))).val();
+  const [orders,targetSnap]=await Promise.all([ordersForDate(date),destination?get(ref(db,'tables/'+destination)):null]);
+  const selected=visitOrders(orders,tNum,sid);
+  if(!selected.length)throw Error('Посещение изменилось. Откройте актуальный список столов.');
+  if(expectedSignature&&expectedSignature!==visitSignature(selected.map(([id,raw])=>normalizeOrder({...raw,id}))))throw Error(visitChanged);
+  if(destination&&(targetSnap.exists()||Object.values(orders||{}).some(order=>String(order.table)===newTNum))){
+    throw Error('Номер '+newTNum+' уже занят. Выберите другой номер.');
+  }
+
+  const writes={};
+  let stock=[];
+  if(destination){
+    const history=meta?.closedSessions?.find(visit=>visit.sid===sid);
+    const current=(meta?.sid||'default')===sid;
+    const moved=current&&meta?{...meta,closedSessions:[]}:{status:'closed',sid,...history};
+    writes['tables/'+destination]={...moved,date,tNum:newTNum,token:genToken()};
+  }else{
+    stock=selected.flatMap(([,raw])=>normalizeOrder({...raw}).items)
+      .map(item=>({...item,qty:-Number(item.qty)}));
+  }
+  if(meta&&(meta.sid||'default')===sid){
+    writes['tables/'+key]=visitAfterRemoval({...meta,date,tNum:String(tNum)},sid,orders);
+  }
+  for(const [id] of selected)writes['orders/'+id+(destination?'/table':'')]=destination?newTNum:null;
+  await commitVisitChange({key,meta,orders:selected,writes,destination,stock,touch:false});
+}
+
+export async function doRenameTable(date,oldTNum,sid,newTNum){
+  newTNum=String(newTNum||'').trim().toUpperCase();
+  if(!newTNum||newTNum===String(oldTNum).trim().toUpperCase())return;
+  if(/[.#$\[\]/\u0000-\u001f\u007f]/.test(newTNum)){fl('fErr','В названии стола недопустимый символ.');return;}
+  try{
+    await changeTableVisit(date,oldTNum,sid||'default',newTNum);
+    fl('fOk','✅ Стол '+oldTNum+' → '+newTNum);
+  }catch(error){fl('fErr',error.message);}
+}
+export async function deleteTable(date,tNum,sid){
+  const visitId=sid||'default';
+  const visible=S.orders.filter(o=>o.date===date&&String(o.table)===String(tNum)&&(o.sid||'default')===visitId);
+  const count=visible.length,signature=visitSignature(visible);
+  const ok=await showConfirm('🗑 Удалить посещение стола '+tNum+'?',
+    'Будет удалено '+count+' '+pl(count,'заказ','заказа','заказов')+' этого посещения.');
+  if(!ok)return;
+  try{
+    await changeTableVisit(date,tNum,visitId,null,signature);
+    fl('fOk','🗑 Посещение стола '+tNum+' удалено');
+  }catch(error){fl('fErr',error.message);}
+}
+
+async function updateOpenVisit(key,expected,fields){
+  try{
+    const result=await runTransaction(ref(db,'tables/'+key),current=>{
+      if(!current||current.status!=='open'||current.sid!==expected.sid||current.openedAt!==expected.openedAt)return;
+      return {...current,...fields};
+    },{applyLocally:false});
+    if(!result.committed)fl('fInfo',visitChanged);
+    return result.committed;
+  }catch{fl('fErr','Не удалось сохранить изменение стола. Проверьте соединение.');return false;}
+}
 export async function logTable(date,tNum){
-  const m=getTMeta(date,tNum);m.loggedAt=Date.now();
-  await fbUpdate('tables',S.tablesMeta);
-  renderTables();fl('fOk','📋 Стол '+tNum+' — внесено в систему в '+fmt2(m.loggedAt));
+  const key=tKey(date,tNum),loggedAt=Date.now();
+  if(await updateOpenVisit(key,S.tablesMeta[key],{loggedAt}))fl('fOk','📋 Стол '+tNum+' — внесено в систему в '+fmt2(loggedAt));
 }
 export async function unlogTable(date,tNum){
-  const m=getTMeta(date,tNum);delete m.loggedAt;m.loggedAt=null;
-  await fbUpdate('tables',S.tablesMeta);
-  renderTables();fl('fInfo','↩ Отметка "вбили в систему" снята');
+  const key=tKey(date,tNum);
+  if(await updateOpenVisit(key,S.tablesMeta[key],{loggedAt:null}))fl('fInfo','↩ Отметка «вбили в систему» снята');
 }
 
 document.addEventListener('click',event=>{
@@ -264,7 +360,7 @@ const CORKAGE_TYPES=[
   {emoji:'🍷',label:'Вино / Шампанское',price:700},
   {emoji:'🥃',label:'Крепкий алкоголь',price:1000},
 ];
-let _corkageTable=null;
+let _corkageTable=null,_corkageVisit=null;
 let _corkageQtys=[0,0,0];
 let _corkageInitial=[0,0,0];
 
@@ -313,13 +409,14 @@ export function corkageAdj(i,delta){
 }
 
 export function _quickCorkagePick(tNum){_quickCorkageOpen=false;openCorkagePicker(tNum);}
-export function openCorkagePicker(tNum){
+export function openCorkagePicker(tNum,visitDate=todayStr()){
   _corkageTable=tNum;
-  const date=todayStr();
-  const meta=getTMeta(date,tNum);
-  const sid=meta.sid||'default';
+  const date=visitDate;
+  const key=tKey(date,tNum),meta=S.tablesMeta[key];
+  const sid=meta?.sid||'default';
+  _corkageVisit={key,date,sid,billRevision:meta?.billRevision,openedAt:meta?.openedAt||0,status:meta?.status||'missing'};
   _corkageInitial=[0,0,0];
-  S.orders.forEach(o=>{
+  if(meta?.status==='open')S.orders.forEach(o=>{
     if(o.date!==date||String(o.table)!==String(tNum)||(o.sid||'default')!==sid)return;
     (o.items||[]).forEach(it=>{
       for(let i=0;i<CORKAGE_TYPES.length;i++){
@@ -338,58 +435,89 @@ export function closeCorkageModal(){
   document.getElementById('corkageOverlay').classList.add('hidden');
   unlockScroll();_corkageTable=null;
 }
+function reduceCorkage(raw,remaining){
+  const removed=CORKAGE_TYPES.map(()=>0);
+  const items=normalizeOrder({...raw}).items;
+  let cost=0;
+  const kept=[];
+  for(const item of items){
+    const index=CORKAGE_TYPES.findIndex(type=>item.name==='Пробковый сбор — '+type.label);
+    const qty=index<0?0:Math.min(Number(item.qty)||0,remaining[index]-removed[index]);
+    if(qty){
+      removed[index]+=qty;
+      cost+=qty*(item.price??CORKAGE_TYPES[index].price);
+    }
+    if(!qty)kept.push(item);
+    else if(item.qty>qty)kept.push({...item,qty:item.qty-qty});
+  }
+  if(!removed.some(Boolean))return;
+  removed.forEach((qty,index)=>{remaining[index]-=qty;});
+  if(!kept.length)return null;
+  const next={...raw,revision:push(ref(db,'orders')).key,items:Object.fromEntries(kept.map(({_fbKey,...item})=>[_fbKey,item])),status:aggStatus(kept)};
+  if(next.status!=='done')delete next.doneAt;
+  if(typeof raw.total==='number')next.total=raw.total-cost;
+  if(items.length===1&&/^\d+[.,]?\d*₽$/.test(raw.note||'')){
+    next.note=(kept[0].qty*(kept[0].price??CORKAGE_TYPES[removed.findIndex(Boolean)].price))+'₽';
+  }
+  return next;
+}
+
 export async function confirmCorkage(){
   if(!_corkageTable)return;
-  const tNum=_corkageTable;
-  const deltas=CORKAGE_TYPES.map((t,i)=>_corkageQtys[i]-_corkageInitial[i]);
-  if(deltas.every(d=>d===0)){closeCorkageModal();return;}
+  const tNum=_corkageTable,date=_corkageVisit.date,key=tKey(date,tNum);
+  const deltas=CORKAGE_TYPES.map((_,i)=>_corkageQtys[i]-_corkageInitial[i]);
+  const expected=_corkageVisit;
   closeCorkageModal();
-  const date=todayStr();const meta=getTMeta(date,tNum);
-  const sid=meta.sid||(meta.sid=Date.now().toString(36));
-  await fbUpdate('tables/'+date+'_'+tNum,meta);
-  const upd={};
-  let totalChange=0;
-
-  // 1) Уменьшение — урезаем/удаляем существующие позиции пробки
-  for(let i=0;i<CORKAGE_TYPES.length;i++){
-    let toRemove=-deltas[i];if(toRemove<=0)continue;
-    const t=CORKAGE_TYPES[i];const targetName=`Пробковый сбор — ${t.label}`;
-    const matches=[];
-    S.orders.forEach(o=>{
-      if(o.date!==date||String(o.table)!==String(tNum)||(o.sid||'default')!==sid)return;
-      (o.items||[]).forEach(it=>{if(it.name===targetName)matches.push({order:o,item:it});});
-    });
-    matches.sort((a,b)=>(b.order.createdAt||0)-(a.order.createdAt||0));
-    for(const{order,item}of matches){
-      if(toRemove<=0)break;
-      const cur=item.qty||0;
-      if(cur<=toRemove){
-        upd[`orders/${order.id}`]=null;
-        toRemove-=cur;totalChange-=cur*t.price;
-      } else {
-        const newQty=cur-toRemove;
-        const itemKey=item._fbKey||item.id;
-        upd[`orders/${order.id}/items/${itemKey}/qty`]=newQty;
-        upd[`orders/${order.id}/note`]=`${newQty*t.price}₽`;
-        totalChange-=toRemove*t.price;toRemove=0;
-      }
+  if(deltas.every(d=>d===0))return;
+  try{
+    const meta=(await get(ref(db,'tables/'+key))).val();
+    const sid=meta?.sid||'default';
+    if(meta?.billRevision!==expected.billRevision||key!==expected.key||sid!==expected.sid||(meta?.openedAt||0)!==expected.openedAt||(meta?.status||'missing')!==expected.status){
+      throw Error('Посещение изменилось. Откройте пробковый сбор заново.');
     }
-  }
-  if(Object.keys(upd).length)await update(ref(db),upd);
 
-  // 2) Увеличение — создаём новые заказы на дельту
-  for(let i=0;i<CORKAGE_TYPES.length;i++){
-    const q=deltas[i];if(q<=0)continue;
-    const t=CORKAGE_TYPES[i];
-    const num=await nextOrderNum();
-    const newRef=push(ref(db,'orders'));
-    const itemId=Date.now().toString(36)+'_cork'+i;
-    const newOrder={id:newRef.key,table:tNum,items:{[itemId]:{id:itemId,name:`Пробковый сбор — ${t.label}`,qty:q,price:t.price,status:'done',doneAt:Date.now()}},note:`${t.price*q}₽`,priority:'normal',status:'done',doneAt:Date.now(),createdAt:Date.now(),num,date,sid};
-    await update(ref(db,'orders/'+newRef.key),newOrder);
-    totalChange+=t.price*q;
-  }
-  const sign=totalChange>=0?'+':'';
-  fl('fOk',`✅ Пробковый сбор ${sign}${totalChange}₽ — Стол ${tNum}`);
+    const writes={},changed=[];
+    const remaining=deltas.map(delta=>Math.max(0,-delta));
+    if(remaining.some(Boolean)){
+      const snapshot=await get(query(ref(db,'orders'),orderByChild('date'),equalTo(date)));
+      const candidates=visitOrders(snapshot.val(),tNum,sid)
+        .sort(([,a],[,b])=>(b.createdAt||0)-(a.createdAt||0));
+      for(const [id,raw] of candidates){
+        if(!remaining.some(Boolean))break;
+        const next=reduceCorkage(raw,remaining);
+        if(next===undefined)continue;
+        writes['orders/'+id]=next;
+        changed.push([id,raw]);
+      }
+      if(remaining.some(Boolean))throw Error('Количество сбора изменилось. Откройте пробковый сбор заново.');
+    }
+
+    if(deltas.some(delta=>delta>0)){
+      const createdAt=Date.now();
+      const newVisit=!meta||meta.status!=='open';
+      const firstOrder=push(ref(db,'orders')).key;
+      const visitId=newVisit?firstOrder:sid;
+      if(newVisit){
+        const closedSessions=[...(meta?.closedSessions||[])];
+        if(meta&&!closedSessions.some(visit=>visit.sid===sid))closedSessions.push({sid,openedAt:meta.openedAt||createdAt,closedAt:meta.closedAt||createdAt});
+        writes['tables/'+key]={date,tNum:String(tNum),sid:visitId,status:'open',token:genToken(),openedAt:createdAt,closedSessions};
+      }
+      for(const [i,type] of CORKAGE_TYPES.entries()){
+        const qty=deltas[i];
+        if(qty<=0)continue;
+        const id=Object.prototype.hasOwnProperty.call(writes,'orders/'+firstOrder)?push(ref(db,'orders')).key:firstOrder;
+        const num=await nextOrderNum(),itemId='cork'+i;
+        const item={id:itemId,name:'Пробковый сбор — '+type.label,qty,price:type.price,status:'done',doneAt:createdAt};
+        writes['orders/'+id]={id,table:tNum,items:{[itemId]:item},note:(qty*type.price)+'₽',priority:'normal',status:'done',doneAt:createdAt,createdAt,num,date,sid:visitId};
+        writes['staffReceipts/'+id]={num,tableKey:key,sid:visitId,previousSid:sid,previousStatus:expected.status,previousOpenedAt:expected.openedAt};
+      }
+      if(newVisit)writes['tables/'+key].billRevision=firstOrder;
+      else if(!changed.length)writes['tables/'+key+'/billRevision']=firstOrder;
+    }
+    if(changed.length)await commitVisitChange({key,meta,orders:changed,writes});
+    else await update(ref(db),writes);
+    fl('fOk','✅ Пробковый сбор обновлён · Стол '+tNum);
+  }catch(error){console.error('confirmCorkage',error);fl('fErr',error.message);}
 }
 
 // ─── DELIVERY LOG ─────────────────────────────────────
@@ -452,16 +580,7 @@ export async function editTableNote(date,tNum){
   });
   if(result===null)return;
   const k=tKey(date,tNum);
-  // Гарантируем что у meta есть sid — иначе после перезагрузки стол выпадет из фильтра
-  if(!meta.sid){
-    const o=S.orders.find(x=>x.date===date&&String(x.table)===String(tNum));
-    meta.sid=(o&&o.sid)||Date.now().toString(36);
-  }
-  if(result)meta.note=result;else delete meta.note;
-  // Сохраняем всю мету целиком (а не только поле note) чтобы не создать «огрызок» без sid/status
-  const payload={...meta,note:result||null};
-  await update(ref(db,'tables/'+k),payload);
-  renderTables();
+  if(!await updateOpenVisit(k,meta,{note:result||null}))return;
   fl('fOk',result?'📝 Заметка сохранена':'🗑 Заметка удалена');
 }
 
@@ -534,7 +653,7 @@ export function renderTables(){
     const tOrders=tOrdersRaw.sort((a,b)=>a.createdAt-b.createdAt);
     const isCurrentSession=meta.sid===sid||(!meta.sid&&sid==='default');
     const isOpen=isCurrentSession&&meta.status!=='closed';
-    const sumItems=summarizeTableItems(tOrders.flatMap(o=>o.items||[]));
+    const sumItems=summarizeTableItems(tOrders.flatMap(o=>o.items||[]).filter(item=>!isCashCup(item.name)));
     const totalSum=sumItems.reduce((sum,row)=>sum+row.kopecks,0)/100;
     const sumLines=sumItems.map(x=>`<div class="sum-line"><span class="sum-item">${esc(shortItemName(x.name))}</span><span class="sum-qty">${x.qty} шт.</span><span class="sum-tot">${x.kopecks?x.kopecks/100+'₽':'—'}</span></div>`).join('')+(totalSum?`<div class="sum-line sum-total"><span class="sum-item">ИТОГО</span><span class="sum-qty"></span><span class="sum-tot">${totalSum}₽</span></div>`:'');
     const loggedAt=meta.loggedAt||null;
@@ -559,10 +678,10 @@ export function renderTables(){
     const expanded=expandedIds.has(cardId);
     const actions=isOpen
       ?`<div class="tb-top-actions"><button class="btn-pay" data-action="closeTable" data-date="${safeDate}" data-tnum="${safeT}" data-sid="${safeSid}">💳 ЗАКРЫТЬ / ОПЛАЧЕН</button>${(S.role==='waiter'||S.role==='admin')?`<button onclick="showQR('${safeT}')" class="btn-sm btn-qr">📱 QR</button>`:''}</div>`
-      :`<button class="btn-reopen" data-action="reopenTable" data-date="${safeDate}" data-tnum="${safeT}">↩ Переоткрыть</button>`;
+      :`<button class="btn-reopen" data-action="reopenTable" data-sid="${safeSid}" data-date="${safeDate}" data-tnum="${safeT}">↩ Переоткрыть</button>`;
     const mgmtBtns=`${isOpen&&(S.role==='admin'||S.role==='waiter')?`<button class="btn-sm bu" data-action="cashTransfer" data-date="${safeDate}" data-tnum="${safeT}" data-sid="${safeSid}">Передать на кассу · тест</button>`:''}<button class="btn-sm bu" data-action="renameTable" data-date="${safeDate}" data-tnum="${safeT}" data-sid="${safeSid}">✏️ Переименовать</button><button class="btn-sm bx" data-action="deleteTable" data-date="${safeDate}" data-tnum="${safeT}" data-sid="${safeSid}">🗑 Удалить стол</button>`;
     const loggedBtn=(S.role==='admin'||S.role==='waiter')&&isOpen?loggedAt?`<div class="tb-logged-actions"><button class="btn-sm bu" data-action="logTable" data-date="${safeDate}" data-tnum="${safeT}">📋 Вбили дозаказ</button><button class="btn-sm tb-unlog-btn" data-action="unlogTable" data-date="${safeDate}" data-tnum="${safeT}">✅ Вбито ${fmt2(loggedAt)} — отменить</button></div>`:`<button class="btn-sm bu" data-action="logTable" data-date="${safeDate}" data-tnum="${safeT}">📋 Вбили в систему</button>`:'';
-    const corkageBtn=(S.role==='admin'||S.role==='waiter')&&isOpen?`<button class="btn-sm btn-corkage" onclick="openCorkagePicker('${safeT}')">🍾 Пробка</button>`:'';
+    const corkageBtn=(S.role==='admin'||S.role==='waiter')&&isOpen?`<button class="btn-sm btn-corkage" onclick="openCorkagePicker('${safeT}','${safeDate}')">🍾 Пробка</button>`:'';
     const noteBtn=isOpen?`<button class="btn-sm btn-note${meta.note?' active':''}" onclick="editTableNote('${safeDate}','${safeT}')">📝 ${meta.note?'Заметка ✓':'Заметка'}</button>`:'';
     const tableNoteHtml=meta.note?`<div class="table-note">📝 ${esc(meta.note)}</div>`:'';
     const headerNoteHint=meta.note?`<span class="tb-note-hint">📝</span>`:'';
@@ -598,21 +717,23 @@ export function renderClosed(){
     const closedAt=isCurrent?meta.closedAt:closedSessionHist?.closedAt;
     const autoClosed=isCurrent?meta.autoClosed:closedSessionHist?.autoClosed;
     const items=tOrders.flatMap(o=>o.items||[]);
-    const pendingMap=Object.create(null);
-    for(const item of items.filter(item=>item.status!=='done')){
-      const key=item.name.trim().toLowerCase();
-      pendingMap[key]??={name:item.name,qty:0};
-      pendingMap[key].qty+=Number(item.qty);
-    }
-    const doneItems=summarizeTableItems(items.filter(item=>item.status==='done'));
-    const totalSum=doneItems.reduce((sum,row)=>sum+row.kopecks,0)/100;
-    const sumLines=[...doneItems.map(x=>`<div class="sum-line"><span class="sum-item">${esc(shortItemName(x.name))}</span><span class="sum-qty">${x.qty} шт.</span><span class="sum-tot">${x.kopecks?x.kopecks/100+'₽':'—'}</span></div>`),...Object.values(pendingMap).sort((a,b)=>a.name.localeCompare(b.name)).map(x=>`<div class="sum-line muted"><span class="sum-item strike">${esc(shortItemName(x.name))}</span><span class="sum-qty">${x.qty}</span><span class="sum-tot">не отдано</span></div>`),totalSum?`<div class="sum-line sum-total"><span class="sum-item">ИТОГО</span><span class="sum-qty"></span><span class="sum-tot">${totalSum}₽</span></div>`:''].join('');
-    const ordersHtml=tOrders.map(o=>{const sico={new:'🕐',making:'🍹',ready:'🟢',done:'✅'}[o.status]||'';const note=o.note?`<div class="tbo-note">💬 ${esc(o.note)}</div>`:'';const lines=(o.items||[]).map(it=>`<div class="tbo-line${it.status==='done'?' tl-done':''}"><span class="tl-name">${esc(shortItemName(it.name))}</span><span class="tl-qty">${it.qty} шт.</span></div>`).join('');return`<div class="tbo-item"><div class="tbo-hdr"><span class="tbo-num">#${esc(o.num)} ${sico}</span><span class="tbo-time">${fmt(o.createdAt)}</span><button class="btn-edit tbo-edit-btn" data-action="edit" data-oid="${escAttr(o.id)}" data-bill="1">✏️</button></div><div class="tbo-lines">${lines}</div>${note}</div>`;}).join('');
+    const saved=tOrders.map(settledLines),frozen=saved.every(lines=>lines!==null);
+    const billed=frozen?saved.flat():items.filter(item=>!isCashCup(item.name));
+    const totals=summarizeTableItems(billed);
+    const totalSum=totals.reduce((sum,row)=>sum+row.kopecks,0)/100;
+    const pending=pendingLines(items);
+    const sumLines=totals.map(row=>'<div class="sum-line"><span class="sum-item">'+esc(shortItemName(row.name))+
+      '</span><span class="sum-qty">'+row.qty+' шт.</span><span class="sum-tot">'+row.kopecks/100+'₽</span></div>').join('')+
+      '<div class="sum-line sum-total"><span class="sum-item">ИТОГО</span><span class="sum-tot">'+totalSum+'₽</span></div>'+
+      (frozen?'':'<p class="em-sub">Расчёт по позициям заказа</p>')+
+      (pending.length?'<h4>Осталось отнести</h4>'+pending.map(row=>'<div class="sum-line"><span class="sum-item">'+
+        esc(shortItemName(row.name))+'</span><span class="sum-qty">'+row.qty+' шт.</span></div>').join(''):'');
+    const ordersHtml=tOrders.map(o=>{const sico={new:'🕐',making:'🍹',ready:'🟢',done:'✅'}[o.status]||'';const note=o.note?`<div class="tbo-note">💬 ${esc(o.note)}</div>`:'';const lines=(o.items||[]).map(it=>`<div class="tbo-line${it.status==='done'?' tl-done':''}"><span class="tl-name">${esc(shortItemName(it.name))}</span><span class="tl-qty">${it.qty} шт.</span></div>`).join('');return`<div class="tbo-item"><div class="tbo-hdr"><span class="tbo-num">#${esc(o.num)} ${sico}</span><span class="tbo-time">${fmt(o.createdAt)}</span></div><div class="tbo-lines">${lines}</div>${note}</div>`;}).join('');
     const totalItems=tOrders.reduce((s,o)=>s+(o.items?o.items.reduce((a,i)=>a+i.qty,0):0),0);
     const safeDate=escAttr(S.closedViewDate),safeT=escAttr(tNum),safeSid=escAttr(sid);
     const cardId='cl-'+encodeURIComponent(JSON.stringify([S.closedViewDate,tNum,sid]));
     const expanded=expandedIds.has(cardId);
-    return`<div class="table-bill closed" id="${escAttr(cardId)}"><button type="button" class="tb-header" data-bill-toggle aria-controls="body-${escAttr(cardId)}" aria-expanded="${expanded}"><div class="tb-left"><div class="tb-num"><small>СТОЛ</small>${esc(tNum)}</div><div class="tb-meta"><b>${tOrders.length} ${pl(tOrders.length,'заказ','заказа','заказов')} · ${totalItems} позиц.</b> с ${fmt(tOrders[0]?.createdAt)}${closedAt?`<span class="tb-paid-time">✅ Закрыт в ${fmt(closedAt)}</span>`:''}</div></div><div class="tb-state-wrap"><span class="tb-st tb-closed">${autoClosed?'⏱ Закрыт автоматически':'✅ Оплачен'}</span><span class="tb-chev${expanded?' open':''}" id="chev-${escAttr(cardId)}">▼</span></div></button><div class="tb-body${expanded?' open':''}" id="body-${escAttr(cardId)}">${ordersHtml}<div class="tb-summary"><h4>📋 ИТОГО</h4>${sumLines||'<div class="tb-summary-empty">Нет позиций</div>'}</div><div class="tb-actions"><button class="btn-reopen" data-action="reopenTable" data-date="${safeDate}" data-tnum="${safeT}">↩ Переоткрыть</button><button class="btn-sm bu" data-action="renameTable" data-date="${safeDate}" data-tnum="${safeT}" data-sid="${safeSid}">✏️ Переименовать</button><button class="btn-sm bx" data-action="deleteTable" data-date="${safeDate}" data-tnum="${safeT}" data-sid="${safeSid}">🗑 Удалить стол</button></div></div></div>`;
+    return`<div class="table-bill closed" id="${escAttr(cardId)}"><button type="button" class="tb-header" data-bill-toggle aria-controls="body-${escAttr(cardId)}" aria-expanded="${expanded}"><div class="tb-left"><div class="tb-num"><small>СТОЛ</small>${esc(tNum)}</div><div class="tb-meta"><b>${tOrders.length} ${pl(tOrders.length,'заказ','заказа','заказов')} · ${totalItems} позиц.</b> с ${fmt(tOrders[0]?.createdAt)}${closedAt?`<span class="tb-paid-time">✅ Закрыт в ${fmt(closedAt)}</span>`:''}</div></div><div class="tb-state-wrap"><span class="tb-st tb-closed">${autoClosed?'⏱ Закрыт автоматически':frozen&&totalSum===0?'Закрыт без оплаты':'✅ Оплачен'}</span><span class="tb-chev${expanded?' open':''}" id="chev-${escAttr(cardId)}">▼</span></div></button><div class="tb-body${expanded?' open':''}" id="body-${escAttr(cardId)}">${ordersHtml}<div class="tb-summary"><h4>📋 ИТОГО</h4>${sumLines||'<div class="tb-summary-empty">Нет позиций</div>'}</div><div class="tb-actions"><button class="btn-reopen" data-action="reopenTable" data-sid="${safeSid}" data-date="${safeDate}" data-tnum="${safeT}">↩ Переоткрыть</button><button class="btn-sm bu" data-action="renameTable" data-date="${safeDate}" data-tnum="${safeT}" data-sid="${safeSid}">✏️ Переименовать</button><button class="btn-sm bx" data-action="deleteTable" data-date="${safeDate}" data-tnum="${safeT}" data-sid="${safeSid}">🗑 Удалить стол</button></div></div></div>`;
   }).join('');
   restoreFocus();
 }

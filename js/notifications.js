@@ -1,3 +1,4 @@
+import{isBillOnlyItem}from'./bill-only-items.js';
 import{S}from'./state.js';
 import{fl}from'./utils.js';
 
@@ -85,7 +86,7 @@ export function notifyNewOrder(order){
   if(navigator.vibrate)navigator.vibrate([150,80,150,80,150]);
   playBeep();
   const table=order?.table||'?';
-  const count=order?.items?Object.keys(order.items).length:'';
+  const count=order?.items?.filter(item=>!isBillOnlyItem(item)).length||'';
   if(swReg&&typeof Notification!=='undefined'&&Notification.permission==='granted'){
     swReg.active?.postMessage({type:'NOTIFY_NEW_ORDER',table,count});
   } else if(typeof Notification!=='undefined'&&Notification.permission==='granted'){
@@ -96,7 +97,7 @@ export function notifyNewOrder(order){
 export function checkNewOrders(newOrders){
   if(!ordersInitialized){ordersInitialized=true;newOrders.forEach(o=>knownOrderIds.add(o.id));return;}
   const newOnes=[];
-  newOrders.forEach(o=>{if(!knownOrderIds.has(o.id)){knownOrderIds.add(o.id);newOnes.push(o);}});
+  newOrders.forEach(o=>{if(!knownOrderIds.has(o.id)){knownOrderIds.add(o.id);if(o.status!=='done')newOnes.push(o);}});
   if(newOnes.length&&(S.role==='barman'||S.role==='admin')){
     notifyNewOrder(newOnes[newOnes.length-1]);
   }

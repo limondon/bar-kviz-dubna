@@ -1,9 +1,10 @@
+import{isBillOnlyItem}from'./bill-only-items.js';
 import{db,ref,query,orderByChild,equalTo,onValue}from'./firebase.js';
 import{S}from'./state.js';
 import{groupQueueItems,isQueueOrderActive}from'./queue-items.js';
 import{esc,escAttr,fmt,dateLbl,empty,setBadge,setEl,todayStr,shiftDS,aggStatus,itemKey,pl,normalizeOrder}from'./utils.js';
 import{BUILTIN_MENU}from'./menu-data.js';
-import{renderTables,renderClosed,getTMeta,getItemPrice}from'./tables.js';
+import{renderTables,renderClosed,getTMeta,getItemPrice,settledLines}from'./tables.js';
 
 // ─── INSTANT ITEMS (пиво/напитки/закуски) ────────────
 export function isInstantItem(name){
@@ -81,10 +82,18 @@ export function adminItemRow(orderId,it,displayName=it.name){
   return`<div class="item-row ${cls}" data-render-key="${lineRenderKey(orderId,it)}"${feedbackRowStyle(orderId,it)}><span class="item-ico">${ico}</span><span class="item-qty">${esc(it.qty)}</span><span class="item-name">${esc(displayName)}</span><div class="item-btns">${btns}</div>${feedbackNotice(orderId,it)}</div>`;
 }
 
+function queueVisitLabel(order){
+  const meta=S.tablesMeta[order.date+'_'+order.table];
+  if(!meta)return '';
+  if((meta.sid||'default')!==(order.sid||'default'))return 'Прошлое посещение · уточните, кому отнести';
+  if(meta.status!=='closed')return '';
+  return meta.autoClosed?'Стол закрыт автоматически':order.settlement?.lines?.some(line=>line.price>0)?'Счёт оплачен':'Счёт закрыт';
+}
+
 // ─── ORDER CARD ───────────────────────────────────────
 export function orderCard(o,isDone){
   const st=o.status;
-  const allItems=o.items||[];
+  const allItems=(o.items||[]).filter(item=>!isBillOnlyItem(item));
   const doneC=allItems.filter(i=>i.status==='done').length;
   const readyC=allItems.filter(i=>i.status==='ready').length;
   const total=allItems.length;
@@ -93,9 +102,10 @@ export function orderCard(o,isDone){
   const stTag={new:`<span class="tag t-new">🕐 ожидает</span>`,making:`<span class="tag t-partial">🍹 готовится</span>`,ready:`<span class="tag t-ready">🟢 ГОТОВО!</span>`,done:`<span class="tag t-done">✓ доставлен</span>`}[st]||'';
   const pTag=o.priority==='urgent'?`<span class="tag t-urgent">🔥 СРОЧНО</span>`:'';
   const note=o.note?`<div class="order-note">💬 ${esc(o.note)}</div>`:'';
-  let banner='';
-  if(st==='ready')banner=`<div class="ready-banner"><div class="rdot"></div>Всё готово — неси на Стол ${esc(o.table)}!</div>`;
-  else if(readyC>0&&st==='making')banner=`<div class="partial-banner">🟢 ${readyC} из ${total} позиц. готовы — можно частично забрать!</div>`;
+  const visitLabel=queueVisitLabel(o);
+  let banner=visitLabel?`<div class="partial-banner">${visitLabel}</div>`:'';
+  if(!visitLabel&&st==='ready')banner=`<div class="ready-banner"><div class="rdot"></div>Всё готово — неси на Стол ${esc(o.table)}!</div>`;
+  else if(!visitLabel&&readyC>0&&st==='making')banner=`<div class="partial-banner">🟢 ${readyC} из ${total} позиц. готовы — можно частично забрать!</div>`;
   const prog=(st==='making'||st==='ready')&&total>1?`<div class="progress-bar"><div class="progress-fill" style="width:${pct}%"></div></div><div class="progress-label">${doneC+readyC} / ${total} готово</div>`:'';
   let itemsHtml='';
   if(!isDone&&S.role==='barman')itemsHtml=`<div class="items-list">${allItems.map(it=>barmanItemRow(o.id,it)).join('')}</div>`;
@@ -103,11 +113,11 @@ export function orderCard(o,isDone){
   else if(!isDone&&S.role==='waiter')itemsHtml=`<div class="items-list">${allItems.map(it=>waiterItemRow(o.id,it)).join('')}</div>`;
   else itemsHtml=`<div class="items-list">${allItems.map(it=>{const ico={new:'⬜',making:'🍹',ready:'🟢',done:'✅'}[it.status]||'⬜';return`<div class="item-row readonly${it.status==='done'?' is-done':''}"><span class="item-ico">${ico}</span><span class="item-qty">${esc(it.qty)}</span><span class="item-name">${esc(it.name)}</span></div>`;}).join('')}</div>`;
   let acts='';const oid=escAttr(o.id);
-  if(isDone){if(S.role==='admin')acts+=`<button class="btn-sm bx" data-action="del" data-oid="${oid}">🗑 Удалить</button>`;}
+  if(isDone){if(!visitLabel&&S.role==='admin')acts+=`<button class="btn-sm bx" data-action="del" data-oid="${oid}">🗑 Удалить</button>`;}
   else{
-    if(S.role==='waiter'||S.role==='admin')acts+=`<button class="btn-edit" data-action="edit" data-oid="${oid}">✏️ Изменить</button>`;
+    if(!visitLabel&&(S.role==='waiter'||S.role==='admin'))acts+=`<button class="btn-edit" data-action="edit" data-oid="${oid}">✏️ Изменить</button>`;
     if((S.role==='waiter'||S.role==='admin')&&readyC>0)acts+=`<button class="btn-sm bd" data-action="deliverall" data-oid="${oid}">✅ Отнести всё (${readyC} поз.)</button>`;
-    if(S.role==='admin')acts+=` <button class="btn-sm bx" data-action="del" data-oid="${oid}">🗑</button>`;
+    if(!visitLabel&&S.role==='admin')acts+=` <button class="btn-sm bx" data-action="del" data-oid="${oid}">🗑</button>`;
   }
   const waitMins=isDone?0:Math.floor((Date.now()-o.createdAt)/60000);
   const waitLbl=!isDone&&o.createdAt?`<span data-created="${escAttr(o.createdAt)}" class="wait-chip${waitMins>=15?' urgent':''}">${waitMins>0?`⏱ ${waitMins} мин${waitMins>=15?' !':''}`:'⏱ &lt;1 мин'}</span>`:'';
@@ -121,9 +131,11 @@ function queueItemCard(group){
   const rows=group.rows.map(({order,item})=>{
     const mins=Math.max(0,Math.floor((Date.now()-order.createdAt)/60000));
     const wait=order.createdAt?`<span class="wait-chip${mins>=15?' urgent':''}" data-created="${escAttr(order.createdAt)}">${mins?`⏱ ${mins} мин`:'⏱ &lt;1 мин'}</span>`:'';
+    const visitLabel=queueVisitLabel(order);
     const note=order.note?`<div class="queue-row-note">💬 ${esc(order.note)}</div>`:'';
     return `<div class="queue-position queue-position-${escAttr(item.status)}" data-render-key="${lineRenderKey(order.id,item)}" data-order-id="${escAttr(order.id)}" data-item-id="${escAttr(item._fbKey||item.id)}">
       <div class="queue-row-meta"><span class="queue-row-status">${statusLabels[item.status]}</span><span>Заказ #${esc(order.num)}${wait}</span>${order.priority==='urgent'?'<span class="tag t-urgent">Срочно</span>':''}</div>
+      ${visitLabel?`<div class="queue-row-note">${visitLabel}</div>`:''}
       ${rowRenderer(order.id,item,'Стол '+order.table)}${item.name!==group.name?`<div class="queue-row-note queue-row-variant">${esc(item.name)}</div>`:''}${note}</div>`;
   }).join('');
   return `<section class="order-card queue-item-card" data-render-key="${escAttr('group:'+group.key)}"${feedbackCardStyle('group:'+group.key,new Set(group.rows.map(({order})=>order.id)))} aria-label="${escAttr(group.name)}">
@@ -239,7 +251,7 @@ function statsRevenue(date,orders){
   let kopecks=0,estimated=false,missing=0;
   for(const order of orders){
     if(order.date!==date)continue;
-    for(const item of order.items||[]){
+    for(const item of settledLines(order)||order.items||[]){
       const qty=Number(item.qty);if(!Number.isFinite(qty)||qty<=0)continue;
       if(/^(?:\d+\s+)?круж(?:ка|ки|ек)$/i.test(String(item.name||'').trim()))continue;
       let price;

@@ -1,5 +1,9 @@
 const {test,expect}=require('@playwright/test');
 const {setup,staff,guest}=require('./spark-fixture.cjs');
+// Unload active queue timers before WebKit shuts down on Windows.
+test.afterEach(async({page,browserName})=>{
+ if(browserName==='webkit'&&!page.isClosed())await page.goto('about:blank');
+});
 const date=()=>new Date().toLocaleDateString('en-CA');
 const line=(name,qty=1,status='new',extra={})=>({name,qty,status,...extra});
 function order(table,minutes,items,extra={}){
@@ -428,7 +432,7 @@ test('legacy sparse arrays use database indices and text orders convert only on 
 for(const status of ['ready','making'])test(`increasing ${status} tea preserves the batch and adds only the extra portion as new`,async({page})=>{
  const env=await queue(page,{a:order(1,5,[line('Сенча + лимон',2,status,{price:350,productId:'tea',makingAt:100,...(status==='ready'?{readyAt:123}:{})})]),b:order(2,3,[line('Сенча + лимон')])},'admin');
  const before=env.data().orders.a.items.row0;
- await page.evaluate(()=>openEditModal('a'));await page.locator('.edit-qty-input').fill('3');await page.locator('#editNote').click();
+ await page.evaluate(billMode=>openEditModal('a',billMode),status==='ready');await page.locator('.edit-qty-input').fill('3');await page.locator('#editNote').click();
  await page.evaluate(()=>saveEditOrder());await expect(page.locator('#editOverlay')).toHaveClass(/hidden/);
  const saved=env.data().orders.a.items;
  expect(Object.keys(saved)).toHaveLength(2);expect(saved.row0).toEqual(before);
@@ -482,8 +486,8 @@ test('editing a comment preserves line IDs, prices, modifiers, ready and deliver
  expect(env.data().orders.a.status).toBe('ready');
  await itemsView(page);await expect(row(page,'a').locator('.queue-row-status')).toContainText('Готов');
  await page.evaluate(()=>openEditModal('a',true));await page.evaluate(()=>saveEditOrder());
- expect(env.data().orders.a.items.row0).toMatchObject({price:350,status:'done',name:'Сенча + лимон',qty:2});
- expect(env.data().orders.a.items.row1).toEqual(before.row1);
+ expect(env.data().orders.a.items).toEqual(before);
+ expect(env.data().orders.a.status).toBe('ready');
  expect(env.errors).toEqual([]);
 });
 

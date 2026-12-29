@@ -1,5 +1,6 @@
 import{S}from'./state.js';
-import{db,ref,runTransaction}from'./firebase.js';
+import{isCashCup}from'./cash-bill.js';
+import{db,ref,push,runTransaction}from'./firebase.js';
 import{baseItemName,itemExtraPrice,normalizeOrder,fl}from'./utils.js';
 
 const key=name=>String(name||'').trim().toLowerCase();
@@ -62,9 +63,10 @@ export function reconcileBillPrices(){
         if(typeof raw.items==='string')items[_fbKey]=line;
         else if(line.price!=null)items[_fbKey].price=line.price;
       }
-      const result={...raw,items};
-      if(raw.total!=null&&normalized.items.every(i=>i.price!=null))
-        result.total=normalized.items.reduce((s,i)=>s+Math.round(i.price*100)*i.qty,0)/100;
+      const result={...raw,items,revision:push(ref(db,'orders')).key};
+      const billItems=normalized.items.filter(item=>!isCashCup(item.name));
+      if(raw.total!=null&&billItems.every(i=>i.price!=null))
+        result.total=billItems.reduce((s,i)=>s+Math.round(i.price*100)*i.qty,0)/100;
       return result;
     },{applyLocally:false}).then(result=>{if(result.committed&&index!==savedProducts)setTimeout(reconcileBillPrices,0);}).catch(()=>fl('fErr','Не удалось пересчитать открытый счёт. Проверьте соединение и обновите страницу.'))
       .finally(()=>pending.delete(order.id));

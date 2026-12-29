@@ -1,4 +1,4 @@
-const CACHE_NAME = 'bar-spark-v29-guest-bundle';
+const CACHE_NAME = 'bar-spark-v32-order-edit-guest';
 const ASSETS = [
   './',
   'index.html',
@@ -8,6 +8,7 @@ const ASSETS = [
   'manifest.json',
   'js/main.js',
   'js/bill-prices.js',
+  'js/bill-only-items.js',
   'js/cash-bill.js',
   'js/cash-transfer.js',
   'js/cash-preflight.js',
@@ -22,6 +23,7 @@ const ASSETS = [
   'js/queue-items.js',
   'js/orders.js',
   'js/tables.js',
+  'js/visit-writes.js',
   'js/menu.js',
   'js/ui.js',
   'js/stock.js',
